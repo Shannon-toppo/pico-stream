@@ -1,0 +1,12 @@
+firmware/build*/
+firmware/test/*.exe
+__pycache__/
+*.bin
+*.rgb565be
+
+# Test videos
+*.webm
+*.mp4
+*.mkv
+*.mov
+*.avi
