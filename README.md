@@ -139,3 +139,21 @@ gcc -O2 -D__MCUXPRESSO -DNO_SIMD -I../src -I../build/_deps/jpegdec-src/src test_
 python ../../host/stream.py video.mp4 --save j.bin
 ./test_jpeg j.bin out.rgb565be
 ```
+
+## ライセンス
+
+[MIT License](LICENSE) です。
+
+ただし `firmware/src/jpegdec_lib.c` は [bitbank2/JPEGDEC](https://github.com/bitbank2/JPEGDEC) のコードをもとに改変したもので、Apache License 2.0 です（[LICENSES/JPEGDEC-Apache-2.0.txt](LICENSES/JPEGDEC-Apache-2.0.txt)）。
+
+依存ライブラリのライセンスは次のとおりです。いずれもこのリポジトリには含まれず、ビルド時や `pip install` で取得します。
+ビルドした `.uf2` には JPEGDEC・Pico SDK・TinyUSB が組み込まれるため、`.uf2` を配布するときはこれらの著作権表示とライセンス文も添えてください。
+
+| ライブラリ | ライセンス |
+|---|---|
+| [bitbank2/JPEGDEC](https://github.com/bitbank2/JPEGDEC) | Apache-2.0 |
+| [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) | BSD-3-Clause |
+| [TinyUSB](https://github.com/hathach/tinyusb)（Pico SDK 同梱） | MIT |
+| [pyserial](https://github.com/pyserial/pyserial)（PC側） | BSD-3-Clause |
+
+PC側が呼び出す ffmpeg は外部コマンドとして実行するだけで、このリポジトリには含まれません。

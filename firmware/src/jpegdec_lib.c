@@ -1,3 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// JPEG_decode_fast420() and fast_put_mcu22_le() are adapted from
+// DecodeJPEG() and JPEGPutMCU22() in bitbank2/JPEGDEC (src/jpeg.inl):
+//   https://github.com/bitbank2/JPEGDEC
+//   Copyright 2020 BitBank Software, Inc. All Rights Reserved.
+//   Licensed under the Apache License, Version 2.0 (the "License");
+//   you may not use this file except in compliance with the License.
+//   You may obtain a copy of the License at
+//      http://www.apache.org/licenses/LICENSE-2.0
+//   (also in LICENSES/JPEGDEC-Apache-2.0.txt of this repository).
+//   Unless required by applicable law or agreed to in writing, software
+//   distributed under the License is distributed on an "AS IS" BASIS,
+//   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//   See the License for the specific language governing permissions and
+//   limitations under the License.
+//
+// Modified by Shannon-toppo, 2026: a 4:2:0 RGB565 little-endian fast path with
+// table-driven color conversion, and skipping of MCUs outside the round LCD.
+// This file stays under the Apache License 2.0; the rest of pico-stream is MIT.
+//
 // Builds bitbank2/JPEGDEC's portable C core (its C API, no Arduino/C++).
 // Compiled with -D__MCUXPRESSO so JPEGDEC.h takes its plain-C branch.
 #include "jpeg.inl"
