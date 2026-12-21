@@ -19,8 +19,10 @@
 static uint8_t fb[LCD_W * LCD_H * 2];
 static struct {
     bool active;
+    bool is16;
     uint16_t x, y, w, h;
     const uint8_t *buf;
+    const uint16_t *buf16;
 } pending;
 static unsigned blits, hooks;
 static unsigned long long pixels_sent;
@@ -32,9 +34,21 @@ bool lcd_busy(void) { return pending.active; }
 
 void lcd_blit_finish(void) {
     if (!pending.active) return;
-    for (int r = 0; r < pending.h; r++)
-        memcpy(fb + ((pending.y + r) * LCD_W + pending.x) * 2, pending.buf + r * pending.w * 2,
-               pending.w * 2);
+    if (pending.is16) {
+        for (int r = 0; r < pending.h; r++) {
+            uint8_t *dst = fb + ((pending.y + r) * LCD_W + pending.x) * 2;
+            const uint16_t *src = pending.buf16 + r * pending.w;
+            for (int c = 0; c < pending.w; c++) {
+                uint16_t v = src[c];
+                dst[c * 2] = (uint8_t)(v >> 8);
+                dst[c * 2 + 1] = (uint8_t)(v & 0xFF);
+            }
+        }
+    } else {
+        for (int r = 0; r < pending.h; r++)
+            memcpy(fb + ((pending.y + r) * LCD_W + pending.x) * 2, pending.buf + r * pending.w * 2,
+                   pending.w * 2);
+    }
     pending.active = false;
 }
 
@@ -45,7 +59,21 @@ void lcd_blit_start(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_
         exit(1);
     }
     pending.active = true;
+    pending.is16 = false;
     pending.x = x, pending.y = y, pending.w = w, pending.h = h, pending.buf = buf;
+    blits++;
+    pixels_sent += (unsigned long long)w * h;
+}
+
+void lcd_blit_start16(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t *buf) {
+    lcd_blit_finish();
+    if (x + w > LCD_W || y + h > LCD_H) {
+        fprintf(stderr, "blit out of bounds: %u,%u %ux%u\n", x, y, w, h);
+        exit(1);
+    }
+    pending.active = true;
+    pending.is16 = true;
+    pending.x = x, pending.y = y, pending.w = w, pending.h = h, pending.buf16 = buf;
     blits++;
     pixels_sent += (unsigned long long)w * h;
 }

@@ -6,6 +6,10 @@
 #include "config.h"
 #include "lcd.h"
 
+void JPEG_fast420_init(void);
+int JPEG_decode_fast420(JPEGIMAGE *pJPEG, int x_off, int y_off, int iOptions,
+                        const int16_t *span_lo, const int16_t *span_hi, int panel_h);
+
 typedef void (*block_hook_t)(void);
 
 // Largest block JPEGDEC hands us with JPEG_USES_DMA: half of its
@@ -17,7 +21,7 @@ typedef struct {
     int next_pack;
     // Two buffers so one can be DMA'd while the next block is packed (same
     // ping-pong rule as the decoder's own buffer, see draw_block).
-    uint8_t pack[2][MAX_BLOCK_PIXELS * 2] __attribute__((aligned(4)));
+    uint16_t pack[2][MAX_BLOCK_PIXELS] __attribute__((aligned(4)));
 } decoder_ctx_t;
 
 static JPEGIMAGE jpg[JPEG_FRAME_DECODERS];  // ~18 KB of decoder state each
@@ -27,6 +31,7 @@ static decoder_ctx_t ctx[JPEG_FRAME_DECODERS];
 static int16_t span_lo[LCD_H], span_hi[LCD_H];
 
 void jpeg_frame_init(void) {
+    JPEG_fast420_init();
     for (int y = 0; y < LCD_H; y++) {
         span_lo[y] = LCD_W;
         span_hi[y] = -1;
@@ -77,23 +82,24 @@ static int draw_block(JPEGDRAW *d) {
     if (lo < x) lo = x;
     if (hi > x + w - 1) hi = x + w - 1;
 
-    const uint8_t *px = (const uint8_t *)d->pPixels;
+    const uint16_t *px = (const uint16_t *)d->pPixels;
     const int cw = hi - lo + 1;
     if (cw <= 0 || h <= 0) {
         lcd_blit_finish();  // nothing visible, but the buffer is about to be reused
     } else if (cw == pitch) {
-        lcd_blit_start((uint16_t)x, (uint16_t)y, (uint16_t)cw, (uint16_t)h, px);
+        lcd_blit_start16((uint16_t)x, (uint16_t)y, (uint16_t)cw, (uint16_t)h, px);
     } else if (cw * h <= MAX_BLOCK_PIXELS) {
-        uint8_t *dst = c->pack[c->next_pack];
+        uint16_t *dst = c->pack[c->next_pack];
         c->next_pack ^= 1;
-        const uint8_t *src = px + (lo - x) * 2;
-        for (int r = 0; r < h; r++) memcpy(dst + r * cw * 2, src + r * pitch * 2, (size_t)cw * 2);
-        lcd_blit_start((uint16_t)lo, (uint16_t)y, (uint16_t)cw, (uint16_t)h, dst);
+        const uint16_t *src = px + (lo - x);
+        for (int r = 0; r < h; r++)
+            memcpy(dst + r * cw, src + r * pitch, (size_t)cw * sizeof(uint16_t));
+        lcd_blit_start16((uint16_t)lo, (uint16_t)y, (uint16_t)cw, (uint16_t)h, dst);
     } else {
         // Larger than expected (should not happen): send row by row.
         for (int r = 0; r < h; r++)
-            lcd_blit_start((uint16_t)lo, (uint16_t)(y + r), (uint16_t)cw, 1,
-                           px + (r * pitch + (lo - x)) * 2);
+            lcd_blit_start16((uint16_t)lo, (uint16_t)(y + r), (uint16_t)cw, 1,
+                             px + r * pitch + (lo - x));
     }
 
     if (c->hook) c->hook();
@@ -108,8 +114,17 @@ int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, void (*o
     }
     ctx[dec].hook = on_block;
     j->pUser = &ctx[dec];                      // handed to draw_block via JPEGDRAW.pUser
-    JPEG_setPixelType(j, RGB565_BIG_ENDIAN);   // byte order the panel expects
-    int ok = JPEG_decode(j, x, y, JPEG_USES_DMA);
+    JPEG_setPixelType(j, RGB565_LITTLE_ENDIAN);
+    // Stop before MCU rows that lie wholly below the panel (e.g. bottom-half
+    // padding). Guard against JPEG_setCropArea's clamping quirk when rounded
+    // dimensions exceed iWidth/iHeight.
+    const int img_w = JPEG_getWidth(j);
+    const int img_h = JPEG_getHeight(j);
+    const int vis_h = LCD_H - y;
+    if (vis_h > 0 && ((vis_h + 15) & ~15) < img_h && (img_w & 15) == 0) {
+        JPEG_setCropArea(j, 0, 0, img_w, vis_h);
+    }
+    int ok = JPEG_decode_fast420(j, x, y, JPEG_USES_DMA, span_lo, span_hi, LCD_H);
     lcd_blit_finish();  // our last block must be out before the buffer is reused
     int err = 0;
     if (!ok) {

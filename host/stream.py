@@ -336,21 +336,30 @@ def run_stats(before: dict, after: dict) -> tuple[dict, bool]:
         return int(v) if v is not None and str(v).isdigit() else None
 
     counters = ("shown", "c0", "c1", "jpeg_err", "resyncs")
+    avgs = (
+        ("avg_us", "shown"),
+        ("spi_wait_us", "shown"),
+        ("c0_avg_us", "c0"),
+        ("c0_wait_us", "c0"),
+        ("c1_avg_us", "c1"),
+        ("c1_wait_us", "c1"),
+    )
     b_shown, a_shown = num(before, "shown"), num(after, "shown")
     if b_shown is None or a_shown is None or a_shown < b_shown:
-        return {k: num(after, k) for k in counters + ("avg_us", "spi_wait_us")}, False
+        return {k: num(after, k) for k in counters + tuple(k for k, _ in avgs)}, False
 
     out = {}
     for k in counters:
         b, a = num(before, k), num(after, k)
         out[k] = a - b if a is not None and b is not None else a
-    shown = out["shown"]
-    for k in ("avg_us", "spi_wait_us"):
+    for k, count_key in avgs:
         b, a = num(before, k), num(after, k)
-        if a is None or b is None or not shown:
+        b_cnt, a_cnt = num(before, count_key), num(after, count_key)
+        cnt = out[count_key]
+        if a is None or b is None or a_cnt is None or b_cnt is None or not cnt:
             out[k] = None
         else:
-            out[k] = round((a * a_shown - b * b_shown) / shown)
+            out[k] = round((a * a_cnt - b * b_cnt) / cnt)
     return out, True
 
 
@@ -363,7 +372,18 @@ def format_pico_stats(before: dict, after: dict) -> str:
         if st["spi_wait_us"] is not None:
             line += f" (of which waiting for SPI {st['spi_wait_us'] / 1000:.1f} ms)"
     if st["c0"] is not None:
-        line += f", core0={st['c0']} core1={st['c1']}"
+        def core_detail(n, avg, wait):
+            s = str(n)
+            if avg is not None:
+                s += f" ({avg / 1000:.1f} ms"
+                if wait is not None:
+                    s += f", wait {wait / 1000:.1f} ms"
+                s += ")"
+            return s
+
+        c0_s = core_detail(st["c0"], st.get("c0_avg_us"), st.get("c0_wait_us"))
+        c1_s = core_detail(st["c1"], st.get("c1_avg_us"), st.get("c1_wait_us"))
+        line += f", core0={c0_s} core1={c1_s}"
     line += (f", jpeg_err={st['jpeg_err']} resyncs={st['resyncs']}"
              f" | sys={after.get('sys')} spi={after.get('spi')}")
     if "ram" in after:

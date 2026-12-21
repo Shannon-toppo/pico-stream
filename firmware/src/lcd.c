@@ -3,29 +3,68 @@
 #include "config.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
+#include "hardware/irq.h"
 #include "hardware/spi.h"
-#include "pico/mutex.h"
+#include "hardware/sync.h"
 #include "pico/platform.h"
 #include "pico/stdlib.h"
 
-// Both cores draw (each decodes part of the frame), so everything that touches
-// the SPI bus or the DMA channel runs under this mutex. A blit's DMA keeps
-// running after the mutex is released; the next blit (from either core) first
-// waits for it. Because there is only one DMA channel, a core's earlier blit
-// is always finished by the time its next lcd_blit_start() returns.
-static mutex_t lcd_mutex;
+// Both cores draw (each decodes part of the frame). State shared between
+// core 0, core 1, and the DMA_IRQ_0 handler (which runs on core 0) is guarded
+// by a hardware spinlock with interrupts disabled while held.
+//
+// At most one blit is active on the DMA channel and one more may sit in the
+// pending queue, so a core whose previous blit has completed can enqueue its
+// next block and return immediately even while the other core is transferring.
+typedef struct {
+    uint16_t x, y, w, h;
+    const void *buf;
+    uint8_t owner;
+    bool is16;
+} blit_req_t;
+
+static spin_lock_t *lcd_lock;
 static int dma_ch = -1;
-static volatile bool blit_active;
+static dma_channel_config dma_cfg8;
+static dma_channel_config dma_cfg16;
+
+static volatile bool active;
+static volatile uint8_t active_owner;
+static volatile bool active_is16;
+static volatile bool has_pending;
+static blit_req_t pending;
+static volatile uint8_t core_inflight[2];
+
+static bool spi_is16;
+static int32_t last_y = -1;
+static int32_t last_y1 = -1;
+
 static uint32_t wait_us[2];  // per core
 
 static inline void cs(bool level) { gpio_put(LCD_PIN_CS, level); }
 static inline void dc(bool level) { gpio_put(LCD_PIN_DC, level); }
 
-static void finish_locked(void);
+// Wait for the SPI shifter to go idle, discard RX bytes, clear overrun, and
+// deassert CS. Caller holds lcd_lock (or runs before core 1 / DMA starts).
+static void finish_spi_locked(void) {
+    while (spi_is_busy(LCD_SPI)) tight_loop_contents();
+    // We only transmit; throw away what the RX FIFO collected and clear overrun.
+    while (spi_is_readable(LCD_SPI)) (void)spi_get_hw(LCD_SPI)->dr;
+    spi_get_hw(LCD_SPI)->icr = SPI_SSPICR_RORIC_BITS;
+    cs(1);
+}
 
-// Caller holds lcd_mutex (or runs before the second core starts).
-static void cmd(uint8_t c, const uint8_t *data, size_t len) {
-    finish_locked();
+// Caller must guarantee the SPI peripheral is idle before changing DSS.
+static inline void spi_set_bits_locked(bool is16) {
+    if (spi_is16 == is16) return;
+    spi_set_format(LCD_SPI, is16 ? 16 : 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+    spi_is16 = is16;
+}
+
+// Caller holds lcd_lock (or runs before core 1 / DMA starts), and SPI is idle.
+static __attribute__((noinline)) void cmd_locked(uint8_t c, const uint8_t *data, size_t len) {
+    while (spi_is_busy(LCD_SPI)) tight_loop_contents();
+    spi_set_bits_locked(false);
     cs(0);
     dc(0);
     spi_write_blocking(LCD_SPI, &c, 1);
@@ -36,11 +75,11 @@ static void cmd(uint8_t c, const uint8_t *data, size_t len) {
     cs(1);
 }
 
-#define CMD0(c) cmd((c), NULL, 0)
+#define CMD0(c) cmd_locked((c), NULL, 0)
 #define CMD(c, ...)                                  \
     do {                                             \
         static const uint8_t d_[] = {__VA_ARGS__};   \
-        cmd((c), d_, sizeof d_);                     \
+        cmd_locked((c), d_, sizeof d_);              \
     } while (0)
 
 static void panel_init_sequence(void) {
@@ -97,12 +136,85 @@ static void panel_init_sequence(void) {
     sleep_ms(120);
     CMD0(0x29);  // display on
     sleep_ms(20);
+    last_y = -1;
+    last_y1 = -1;
+}
+
+// Start a blit immediately. Caller holds lcd_lock and guarantees SPI is idle
+// with CS high.
+static void start_blit_locked(const blit_req_t *req) {
+    const uint16_t x1 = (uint16_t)(req->x + req->w - 1);
+    const uint16_t y1 = (uint16_t)(req->y + req->h - 1);
+    const uint8_t caset[4] = {
+        (uint8_t)(req->x >> 8),
+        (uint8_t)(req->x & 0xFF),
+        (uint8_t)(x1 >> 8),
+        (uint8_t)(x1 & 0xFF),
+    };
+
+    active = true;
+    active_owner = req->owner;
+    active_is16 = req->is16;
+
+    cmd_locked(0x2A, caset, 4);
+    if ((int32_t)req->y != last_y || (int32_t)y1 != last_y1) {
+        const uint8_t raset[4] = {
+            (uint8_t)(req->y >> 8),
+            (uint8_t)(req->y & 0xFF),
+            (uint8_t)(y1 >> 8),
+            (uint8_t)(y1 & 0xFF),
+        };
+        cmd_locked(0x2B, raset, 4);
+        last_y = (int32_t)req->y;
+        last_y1 = (int32_t)y1;
+    }
+
+    const uint8_t ramwr = 0x2C;
+    cs(0);
+    dc(0);
+    // spi_write_blocking drains RX and waits until SPI is idle before returning.
+    spi_write_blocking(LCD_SPI, &ramwr, 1);
+    dc(1);
+    spi_set_bits_locked(active_is16);
+
+    const uint32_t count = active_is16
+                               ? (uint32_t)req->w * req->h
+                               : (uint32_t)req->w * req->h * 2;
+    dma_channel_configure((uint)dma_ch,
+                          active_is16 ? &dma_cfg16 : &dma_cfg8,
+                          &spi_get_hw(LCD_SPI)->dr,
+                          req->buf,
+                          dma_encode_transfer_count(count),
+                          true);
+    // CS stays low until the DMA completion IRQ drains the SPI FIFO.
+}
+
+static void lcd_dma_irq_handler(void) {
+    dma_hw->ints0 = 1u << (uint)dma_ch;
+    uint32_t saved = spin_lock_blocking(lcd_lock);
+    if (active) {
+        finish_spi_locked();
+        if (core_inflight[active_owner] > 0) {
+            core_inflight[active_owner]--;
+        }
+        if (has_pending) {
+            blit_req_t req = pending;
+            has_pending = false;
+            start_blit_locked(&req);
+        } else {
+            active = false;
+        }
+    }
+    spin_unlock(lcd_lock, saved);
 }
 
 void lcd_init(void) {
-    mutex_init(&lcd_mutex);
+    int lock_num = spin_lock_claim_unused(true);
+    lcd_lock = spin_lock_init((uint)lock_num);
+
     spi_init(LCD_SPI, LCD_SPI_HZ);
     spi_set_format(LCD_SPI, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+    spi_is16 = false;
     gpio_set_function(LCD_PIN_SCK, GPIO_FUNC_SPI);
     gpio_set_function(LCD_PIN_MOSI, GPIO_FUNC_SPI);
 
@@ -115,12 +227,26 @@ void lcd_init(void) {
     gpio_put(LCD_PIN_BL, 0);
 
     dma_ch = dma_claim_unused_channel(true);
-    dma_channel_config c = dma_channel_get_default_config(dma_ch);
-    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
-    channel_config_set_dreq(&c, spi_get_dreq(LCD_SPI, true));
-    channel_config_set_read_increment(&c, true);
-    channel_config_set_write_increment(&c, false);
-    dma_channel_configure(dma_ch, &c, &spi_get_hw(LCD_SPI)->dr, NULL, 0, false);
+    const uint dreq = spi_get_dreq(LCD_SPI, true);
+
+    dma_cfg8 = dma_channel_get_default_config((uint)dma_ch);
+    channel_config_set_transfer_data_size(&dma_cfg8, DMA_SIZE_8);
+    channel_config_set_dreq(&dma_cfg8, dreq);
+    channel_config_set_read_increment(&dma_cfg8, true);
+    channel_config_set_write_increment(&dma_cfg8, false);
+
+    dma_cfg16 = dma_channel_get_default_config((uint)dma_ch);
+    channel_config_set_transfer_data_size(&dma_cfg16, DMA_SIZE_16);
+    channel_config_set_dreq(&dma_cfg16, dreq);
+    channel_config_set_read_increment(&dma_cfg16, true);
+    channel_config_set_write_increment(&dma_cfg16, false);
+
+    dma_channel_configure((uint)dma_ch, &dma_cfg8, &spi_get_hw(LCD_SPI)->dr, NULL, 0, false);
+
+    dma_channel_acknowledge_irq0((uint)dma_ch);
+    dma_channel_set_irq0_enabled((uint)dma_ch, true);
+    irq_set_exclusive_handler(DMA_IRQ_0, lcd_dma_irq_handler);
+    irq_set_enabled(DMA_IRQ_0, true);
 
     // Hardware reset.
     gpio_put(LCD_PIN_RST, 1);
@@ -135,34 +261,23 @@ void lcd_init(void) {
 }
 
 bool lcd_busy(void) {
-    return blit_active && (dma_channel_is_busy(dma_ch) || spi_is_busy(LCD_SPI));
-}
-
-static void finish_locked(void) {
-    if (!blit_active) return;
-    dma_channel_wait_for_finish_blocking(dma_ch);
-    while (spi_is_busy(LCD_SPI)) tight_loop_contents();
-    // We only transmit; throw away what the RX FIFO collected and clear overrun.
-    while (spi_is_readable(LCD_SPI)) (void)spi_get_hw(LCD_SPI)->dr;
-    spi_get_hw(LCD_SPI)->icr = SPI_SSPICR_RORIC_BITS;
-    cs(1);
-    blit_active = false;
-}
-
-// Take the bus, waiting for whatever blit is still running. The time spent
-// here (DMA of either core plus the other core holding the mutex) is
-// counted as "waiting for SPI" for the calling core.
-static void lock_and_drain(void) {
-    uint32_t t0 = time_us_32();
-    mutex_enter_blocking(&lcd_mutex);
-    finish_locked();
-    wait_us[get_core_num()] += time_us_32() - t0;
+    return active || has_pending;
 }
 
 void lcd_blit_finish(void) {
-    if (!blit_active) return;  // racy peek is fine: worst case we take the lock for nothing
-    lock_and_drain();
-    mutex_exit(&lcd_mutex);
+    const uint8_t core = (uint8_t)get_core_num();
+    if (core_inflight[core] == 0) return;  // racy peek is fine: only waits on own blit
+    uint32_t t0 = time_us_32();
+    for (;;) {
+        while (core_inflight[core] != 0) tight_loop_contents();
+        uint32_t saved = spin_lock_blocking(lcd_lock);
+        if (core_inflight[core] == 0) {
+            wait_us[core] += time_us_32() - t0;
+            spin_unlock(lcd_lock, saved);
+            return;
+        }
+        spin_unlock(lcd_lock, saved);
+    }
 }
 
 uint32_t lcd_take_wait_us(void) {
@@ -172,21 +287,45 @@ uint32_t lcd_take_wait_us(void) {
     return v;
 }
 
-void lcd_blit_start(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t *buf) {
-    const uint16_t x1 = x + w - 1, y1 = y + h - 1;
-    const uint8_t caset[4] = {x >> 8, x & 0xFF, x1 >> 8, x1 & 0xFF};
-    const uint8_t raset[4] = {y >> 8, y & 0xFF, y1 >> 8, y1 & 0xFF};
-    lock_and_drain();
-    cmd(0x2A, caset, 4);
-    cmd(0x2B, raset, 4);
+static void enqueue_blit(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                         const void *buf, bool is16) {
+    if (w == 0 || h == 0) return;
 
-    const uint8_t ramwr = 0x2C;
-    cs(0);
-    dc(0);
-    spi_write_blocking(LCD_SPI, &ramwr, 1);
-    dc(1);
-    blit_active = true;
-    dma_channel_transfer_from_buffer_now(dma_ch, buf, (uint32_t)w * h * 2);
-    // CS stays low until the next blit or lcd_blit_finish() drains this one.
-    mutex_exit(&lcd_mutex);
+    const uint8_t core = (uint8_t)get_core_num();
+    const blit_req_t req = {
+        .x = x,
+        .y = y,
+        .w = w,
+        .h = h,
+        .buf = buf,
+        .owner = core,
+        .is16 = is16,
+    };
+
+    uint32_t t0 = time_us_32();
+    for (;;) {
+        while (core_inflight[core] != 0 || has_pending) tight_loop_contents();
+        uint32_t saved = spin_lock_blocking(lcd_lock);
+        if (core_inflight[core] == 0 && !has_pending) {
+            wait_us[core] += time_us_32() - t0;
+            core_inflight[core] = 1;
+            if (!active) {
+                start_blit_locked(&req);
+            } else {
+                pending = req;
+                has_pending = true;
+            }
+            spin_unlock(lcd_lock, saved);
+            return;
+        }
+        spin_unlock(lcd_lock, saved);
+    }
+}
+
+void lcd_blit_start(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t *buf) {
+    enqueue_blit(x, y, w, h, buf, false);
+}
+
+void lcd_blit_start16(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t *buf) {
+    enqueue_blit(x, y, w, h, buf, true);
 }

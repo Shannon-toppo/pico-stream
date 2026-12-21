@@ -39,8 +39,15 @@ static volatile bool slot_busy[NSLOTS];
 static proto_t proto;
 
 // Payloads core 0 decodes itself, in arrival order (core 0 only).
+// Each entry records how many jobs had been sent to core 1 before it, so core 0
+// waits until core 1 finishes that frame's top half (y=0..127) before drawing
+// the bottom half (y=128..239), eliminating the mid-screen seam while both
+// cores stay overlapped on adjacent frames (top N+1 alongside bottom N).
 static int q0[NSLOTS];
+static uint32_t q0_c1_seq[NSLOTS];
 static unsigned q0_head, q0_count;
+static uint32_t c1_pushed;
+static volatile uint32_t c1_done;
 
 static absolute_time_t last_rx;
 
@@ -84,7 +91,12 @@ static void process(int core, int slot, void (*on_block)(void)) {
 // ---------------------------------------------------------------- core 1
 
 static void core1_main(void) {
-    for (;;) process(1, (int)multicore_fifo_pop_blocking(), NULL);
+    for (;;) {
+        int slot = (int)multicore_fifo_pop_blocking();
+        process(1, slot, NULL);
+        __dmb();
+        c1_done++;
+    }
 }
 
 // ---------------------------------------------------------------- core 0
@@ -122,24 +134,32 @@ static void show_test_pattern(void) {
 }
 
 static void send_info(void) {
-    uint32_t shown = stats[0].shown + stats[1].shown;
-    uint64_t busy = stats[0].busy_us + stats[1].busy_us;
-    uint64_t wait = stats[0].wait_us + stats[1].wait_us;
-    uint32_t avg_us = shown ? (uint32_t)(busy / shown) : 0;
-    uint32_t wait_us = shown ? (uint32_t)(wait / shown) : 0;
-    char line[320];
-    int n = snprintf(line, sizeof line,
-                     "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 frames=%lu shown=%lu "
-                     "c0=%lu c1=%lu avg_us=%lu spi_wait_us=%lu ram=%d jpeg_err=%lu last_err=%lu "
-                     "resyncs=%lu\n",
-                     LCD_W, LCD_H, CHIP_NAME, (unsigned long)(clock_get_hz(clk_sys) / 1000000),
-                     (unsigned)spi_get_baudrate(LCD_SPI), (unsigned)SLOT_SIZE,
-                     (unsigned long)proto.frames, (unsigned long)shown,
-                     (unsigned long)stats[0].shown, (unsigned long)stats[1].shown,
-                     (unsigned long)avg_us, (unsigned long)wait_us, PICO_COPY_TO_RAM,
-                     (unsigned long)(stats[0].jpeg_err + stats[1].jpeg_err),
-                     (unsigned long)(stats[1].last_err ? stats[1].last_err : stats[0].last_err),
-                     (unsigned long)proto.resyncs);
+    uint32_t c0 = stats[0].shown, c1 = stats[1].shown;
+    uint64_t b0 = stats[0].busy_us, b1 = stats[1].busy_us;
+    uint64_t w0 = stats[0].wait_us, w1 = stats[1].wait_us;
+    uint32_t shown = c0 + c1;
+    uint32_t avg_us = shown ? (uint32_t)((b0 + b1) / shown) : 0;
+    uint32_t wait_us = shown ? (uint32_t)((w0 + w1) / shown) : 0;
+    uint32_t c0_avg_us = c0 ? (uint32_t)(b0 / c0) : 0;
+    uint32_t c0_wait_us = c0 ? (uint32_t)(w0 / c0) : 0;
+    uint32_t c1_avg_us = c1 ? (uint32_t)(b1 / c1) : 0;
+    uint32_t c1_wait_us = c1 ? (uint32_t)(w1 / c1) : 0;
+    char line[384];
+    int n = snprintf(
+        line, sizeof line,
+        "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 frames=%lu shown=%lu "
+        "c0=%lu c1=%lu avg_us=%lu spi_wait_us=%lu c0_avg_us=%lu c0_wait_us=%lu "
+        "c1_avg_us=%lu c1_wait_us=%lu ram=%d jpeg_err=%lu last_err=%lu resyncs=%lu\n",
+        LCD_W, LCD_H, CHIP_NAME, (unsigned long)(clock_get_hz(clk_sys) / 1000000),
+        (unsigned)spi_get_baudrate(LCD_SPI), (unsigned)SLOT_SIZE,
+        (unsigned long)proto.frames, (unsigned long)shown,
+        (unsigned long)c0, (unsigned long)c1,
+        (unsigned long)avg_us, (unsigned long)wait_us,
+        (unsigned long)c0_avg_us, (unsigned long)c0_wait_us,
+        (unsigned long)c1_avg_us, (unsigned long)c1_wait_us, PICO_COPY_TO_RAM,
+        (unsigned long)(stats[0].jpeg_err + stats[1].jpeg_err),
+        (unsigned long)(stats[1].last_err ? stats[1].last_err : stats[0].last_err),
+        (unsigned long)proto.resyncs);
     tud_cdc_write(line, (uint32_t)n);
     tud_cdc_write_flush();
 }
@@ -148,9 +168,12 @@ static void dispatch(const proto_frame_t *f) {
     jobs[f->slot] = *f;
     __dmb();
     if (f->y < LCD_H / 2) {
+        c1_pushed++;
         multicore_fifo_push_blocking((uint32_t)f->slot);  // never full: <= NSLOTS jobs
     } else {
-        q0[(q0_head + q0_count) % NSLOTS] = f->slot;
+        unsigned idx = (q0_head + q0_count) % NSLOTS;
+        q0[idx] = f->slot;
+        q0_c1_seq[idx] = c1_pushed;
         q0_count++;
     }
 }
@@ -208,7 +231,7 @@ int main(void) {
 
     for (;;) {
         pump();
-        if (q0_count) {
+        if (q0_count && (int32_t)(c1_done - q0_c1_seq[q0_head]) >= 0) {
             int s = q0[q0_head];
             q0_head = (q0_head + 1) % NSLOTS;
             q0_count--;
