@@ -6,7 +6,8 @@
 #define jpeg420_block portable_block
 #define jpeg420_columns portable_columns
 #define jpeg420_rows_c portable_rows_c
-#define jpeg420_rows_y portable_rows_y
+#define jpeg420_rows_y565 portable_rows_y565
+#define jpeg420_rows_y888 portable_rows_y888
 #define jpeg420_chroma portable_chroma
 #define jpeg420_chroma_fill portable_chroma_fill
 #include "../src/jpeg420.c"

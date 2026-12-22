@@ -6,10 +6,12 @@
 
 typedef struct {
     int x, y;  // where the image goes on the panel
+    jpeg420_format_t format;
     void (*on_block)(void);
 } target_t;
 
 static jpeg420_t decoder[JPEG_FRAME_DECODERS];
+static jpeg420_format_t last_format[JPEG_FRAME_DECODERS];
 
 // Visible columns of each panel row: span_lo[y]..span_hi[y] (empty if hi < lo).
 static int16_t span_lo[LCD_H], span_hi[LCD_H];
@@ -53,7 +55,7 @@ static void block_span(void *ctx, int y, int *lo, int *hi) {
 // Send a run of decoded blocks, trimmed to the columns that are visible on the
 // (round) panel. The decoder uses its buffers in turn, so it can go on while the
 // last few are being sent.
-static void draw_block(void *ctx, int x, int y, int pitch, uint16_t *px) {
+static void draw_block(void *ctx, int x, int y, int pitch, void *px) {
     const target_t *t = ctx;
     x += t->x;
     y += t->y;
@@ -62,28 +64,45 @@ static void draw_block(void *ctx, int x, int y, int pitch, uint16_t *px) {
     visible(y, h, &lo, &hi);
     if (lo < x) lo = x;
     if (hi > x + pitch - 1) hi = x + pitch - 1;
-    // Keep pixel pairs together, so the rows below can be moved word by word.
+    // Keep pixel pairs together, so the rows below can be moved word by word (or
+    // in three halfwords for 3-byte pixels).
     lo -= (lo - x) & 1;
     const int w = (hi - lo + 2) & ~1;
     if (w > 0 && h > 0) {
-        if (w < pitch) {
-            // Close the gaps between the rows. Every pixel moves towards the
-            // start of the buffer, so ascending order is safe.
-            const uint32_t *src = (const uint32_t *)(px + (lo - x));
-            uint32_t *dst = (uint32_t *)px;
-            for (int r = 0; r < h; r++, src += (pitch - w) / 2)
-                for (int i = 0; i < w / 2; i++) *dst++ = *src++;
+        // Where the rows are wider than what is visible, close the gaps between
+        // them. Every pixel moves towards the start of the buffer, so ascending
+        // order is safe.
+        if (t->format == JPEG420_RGB888) {
+            if (w < pitch) {
+                const uint16_t *src = (const uint16_t *)px + (lo - x) / 2 * 3;
+                uint16_t *dst = px;
+                for (int r = 0; r < h; r++, src += (pitch - w) / 2 * 3)
+                    for (int i = 0; i < w / 2 * 3; i++) *dst++ = *src++;
+            }
+            lcd_blit_start888((uint16_t)lo, (uint16_t)y, (uint16_t)w, (uint16_t)h, px);
+        } else {
+            if (w < pitch) {
+                const uint32_t *src = (const uint32_t *)px + (lo - x) / 2;
+                uint32_t *dst = px;
+                for (int r = 0; r < h; r++, src += (pitch - w) / 2)
+                    for (int i = 0; i < w / 2; i++) *dst++ = *src++;
+            }
+            lcd_blit_start16((uint16_t)lo, (uint16_t)y, (uint16_t)w, (uint16_t)h, px);
         }
-        lcd_blit_start16((uint16_t)lo, (uint16_t)y, (uint16_t)w, (uint16_t)h, px);
     } else {
         lcd_blit_finish();  // nothing to send, so the count below would be one short
     }
     if (t->on_block) t->on_block();
-    lcd_blit_wait(JPEG420_BUFFERS - 1);
+    lcd_blit_wait(JPEG420_BUFFERS(t->format) - 1);
 }
 
-int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, void (*on_block)(void)) {
-    target_t t = {x, y, on_block};
+int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, bool deep_color, void (*on_block)(void)) {
+    const jpeg420_format_t format = deep_color ? JPEG420_RGB888 : JPEG420_RGB565;
+    if (format != last_format[dec]) {
+        lcd_blit_finish();  // the decoder is about to divide up its buffers differently
+        last_format[dec] = format;
+    }
+    target_t t = {x, y, format, on_block};
     const jpeg420_sink_t sink = {block_span, draw_block, &t};
-    return jpeg420_decode(&decoder[dec], data, len, LCD_H - y, &sink);
+    return jpeg420_decode(&decoder[dec], data, len, LCD_H - y, format, &sink);
 }

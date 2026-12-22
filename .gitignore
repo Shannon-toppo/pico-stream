@@ -3,6 +3,7 @@ firmware/test/*.exe
 __pycache__/
 *.bin
 *.rgb565be
+*.rgb24
 
 # Test videos
 *.webm

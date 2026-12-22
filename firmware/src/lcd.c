@@ -22,11 +22,17 @@
 // Blits from both cores go through one queue and are sent in the order they
 // were queued. queue[q_head] is on the DMA channel whenever q_count > 0; the DMA
 // interrupt starts the next one, so the bus stays busy while the cores decode.
+typedef enum {
+    PIXELS_565_BE,  // bytes, as the panel wants them
+    PIXELS_565,     // native uint16_t, sent as 16-bit words
+    PIXELS_888,     // bytes R, G, B; the panel uses the upper 6 bits of each
+} pixels_t;
+
 typedef struct {
     uint16_t x, y, w, h;
     const void *buf;
     uint8_t owner;
-    bool is16;
+    pixels_t pixels;
 } blit_req_t;
 
 static spin_lock_t *lcd_lock;
@@ -42,6 +48,12 @@ static volatile uint8_t core_inflight[2];  // queued or active, per core
 static bool bus_is16;
 static int32_t last_y = -1;
 static int32_t last_y1 = -1;
+
+// Parameter of 3Ah: how pixels are sent. The panel's memory always has 18 bits
+// per pixel, so blits of both kinds can be mixed on one screen.
+#define COLMOD_16BIT 0x05
+#define COLMOD_18BIT 0x06
+static uint8_t colmod;
 
 static uint32_t wait_us[2];  // per core
 
@@ -217,7 +229,8 @@ static void panel_init_sequence(void) {
     CMD(0x8F, 0xFF);
     CMD(0xB6, 0x00, 0x00);
     CMD(0x36, LCD_MADCTL);
-    CMD(0x3A, 0x05);  // 16 bit/pixel
+    CMD(0x3A, COLMOD_16BIT);
+    colmod = COLMOD_16BIT;
     CMD(0x90, 0x08, 0x08, 0x08, 0x08);
     CMD(0xBD, 0x06);
     CMD(0xBC, 0x00);
@@ -279,18 +292,24 @@ static void start_blit_locked(const blit_req_t *req) {
         last_y1 = (int32_t)y1;
     }
 
+    const uint8_t want_colmod = req->pixels == PIXELS_888 ? COLMOD_18BIT : COLMOD_16BIT;
+    if (colmod != want_colmod) {
+        colmod = want_colmod;
+        cmd_locked(0x3A, &want_colmod, 1);
+    }
+
     // CS goes high between the command and the pixels, so the panel ignores
     // whatever SCK does while the word width changes.
     cmd_locked(0x2C, NULL, 0);
-    bus_set_bits(req->is16);
+    const bool is16 = req->pixels == PIXELS_565;
+    bus_set_bits(is16);
     dc(1);
     cs(0);
 
-    const uint32_t count = req->is16
-                               ? (uint32_t)req->w * req->h
-                               : (uint32_t)req->w * req->h * 2;
+    // Number of 16-bit words or of bytes.
+    const uint32_t count = (uint32_t)req->w * req->h * (is16 ? 1 : req->pixels == PIXELS_888 ? 3 : 2);
     dma_channel_configure((uint)dma_ch,
-                          req->is16 ? &dma_cfg16 : &dma_cfg8,
+                          is16 ? &dma_cfg16 : &dma_cfg8,
                           bus_tx_reg(),
                           req->buf,
                           dma_encode_transfer_count(count),
@@ -377,7 +396,7 @@ uint32_t lcd_take_wait_us(void) {
 }
 
 static void enqueue_blit(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
-                         const void *buf, bool is16) {
+                         const void *buf, pixels_t pixels) {
     if (w == 0 || h == 0) return;
 
     const uint8_t core = (uint8_t)get_core_num();
@@ -388,7 +407,7 @@ static void enqueue_blit(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         .h = h,
         .buf = buf,
         .owner = core,
-        .is16 = is16,
+        .pixels = pixels,
     };
 
     for (;;) {
@@ -406,9 +425,13 @@ static void enqueue_blit(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 }
 
 void lcd_blit_start(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t *buf) {
-    enqueue_blit(x, y, w, h, buf, false);
+    enqueue_blit(x, y, w, h, buf, PIXELS_565_BE);
 }
 
 void lcd_blit_start16(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t *buf) {
-    enqueue_blit(x, y, w, h, buf, true);
+    enqueue_blit(x, y, w, h, buf, PIXELS_565);
+}
+
+void lcd_blit_start888(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t *buf) {
+    enqueue_blit(x, y, w, h, buf, PIXELS_888);
 }
