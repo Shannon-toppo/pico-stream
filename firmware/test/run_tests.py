@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Build and run all tests that work without a Pico. Needs gcc (or $CC).
 
+With --sanitize they also check every memory access and for undefined
+behaviour. Works on Linux and macOS; gcc for Windows has no such libraries.
+
 The last one decodes what host/stream.py really sends; it needs ffmpeg and is
 skipped without it. The tests on the Pico itself are in device_test.c.
 """
@@ -55,6 +58,8 @@ def stream_test(tmp: Path) -> tuple[bool, str]:
 
 
 def main() -> int:
+    if "--sanitize" in sys.argv[1:]:
+        FLAGS.extend(["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
     if not shutil.which(CC):
         sys.exit(f"{CC} not found on PATH")
     failed = []

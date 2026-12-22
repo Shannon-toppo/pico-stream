@@ -132,6 +132,7 @@ python firmware/test/run_tests.py
 ```
 
 gcc だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。Pico 用のソースをそのまま PC でコンパイルして調べます。
+PR と `master` へのプッシュでは、GitHub Actions が同じテストを自動で実行します（Linux、`--sanitize` でメモリの範囲外アクセスも検査）。
 
 | テスト | 調べること |
 |---|---|
