@@ -147,7 +147,8 @@ static void send_info(void) {
     char line[384];
     int n = snprintf(
         line, sizeof line,
-        "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 depth=18 chroma=444 frames=%lu shown=%lu "
+        "PSTREAM 3 %dx%d %s fw=" PICO_PROGRAM_VERSION_STRING " sys=%luMHz spi=%u max=%u jpeg=1 dec=2 "
+        "depth=18 chroma=444 frames=%lu shown=%lu "
         "c0=%lu c1=%lu avg_us=%lu spi_wait_us=%lu c0_avg_us=%lu c0_wait_us=%lu "
         "c1_avg_us=%lu c1_wait_us=%lu ram=%d jpeg_err=%lu last_err=%lu resyncs=%lu\n",
         LCD_W, LCD_H, CHIP_NAME, (unsigned long)(clock_get_hz(clk_sys) / 1000000),

@@ -7,7 +7,9 @@ endif ()
 
 include(pico_sdk_import.cmake)
 
-project(pico_stream C CXX ASM)
+# The release version. picotool shows it, the info reply sends it ("fw="), and
+# release.ps1 names the zip after it.
+project(pico_stream VERSION 1.0.0 LANGUAGES C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 
 pico_sdk_init()
@@ -26,6 +28,8 @@ add_executable(pico_stream
 target_include_directories(pico_stream PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/src
 )
+pico_set_program_version(pico_stream ${PROJECT_VERSION})
+pico_set_program_url(pico_stream "https://github.com/Shannon-toppo/pico-stream")
 target_compile_options(pico_stream PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Damaged JPEGs can overflow the decoder's arithmetic; wrap like the assembly does.
 set_source_files_properties(src/jpeg420.c test/jpeg420_portable.c PROPERTIES COMPILE_OPTIONS -fwrapv)

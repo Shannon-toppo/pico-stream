@@ -33,6 +33,35 @@ SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハード�
   円にまったくかからないブロックは送りません。SPIで送るデータは16%（4:4:4 では18%）減ります。
   四角い液晶では `config.h` の `LCD_ROUND` を0にしてください。
 
+## ビルドせずに使う
+
+[Releases](https://github.com/Shannon-toppo/pico-stream/releases) の `pico-stream-<版番号>.zip` に、書き込み用の `.uf2` と PC 側の `stream.py` が入っています。
+
+1. [配線](#配線) のとおりに液晶をつなぎます。
+2. zip を展開し、`firmware` フォルダから使うボードに合う `.uf2` を選びます。
+
+   | ファイル名の末尾 | ボード | 説明 |
+   |---|---|---|
+   | `pico-200mhz` | Pico / Pico W | 推奨版。公式に保証された最高クロックの 200MHz で動き、画質がいちばん良い |
+   | `pico-125mhz` | Pico / Pico W | 標準のクロックで動く。`pico-200mhz` が起動しないときに使う（純正以外のボードで起こることがある） |
+   | `pico2-untested` | Pico 2 | Pico 2 の実機でテストしていないため、動作は保証できない |
+
+3. Pico の BOOTSEL を押しながら USB につなぎ、出てきたドライブへ `.uf2` をコピーします。再起動して液晶にカラーバーが出れば成功です。
+4. PC に Python 3.9 以降と ffmpeg を入れ、展開したフォルダで次を実行します。
+
+   ```powershell
+   cd host
+   pip install -r requirements.txt
+   python stream.py video.mp4
+   ```
+
+ほかの使い方は [PC側](#pc側)、映像が乱れるときやコマ落ちするときは [調整](#調整) を見てください。
+書き込みに失敗したり起動しなかったりしても、BOOTSEL を押しながらつなげば別の `.uf2` を書き込めます。
+Pico 用の2種類は、Pico W の実機で動作を確認しています。
+
+> [!WARNING]
+> Pico 2（RP2350）用の `.uf2` はビルドできることだけを確かめたもので、Pico 2 の実機では一度もテストしていません。動作は保証できません。
+
 ## 画質
 
 `stream.py` は `--fps` と Pico のクロックから、再生に間に合う範囲でいちばん良い設定を自動で選びます。
@@ -77,8 +106,8 @@ USB や Pico の処理が追いつかないときは、まず1フレームの大
 
 ## ファームウェアのビルド
 
-このPCでは SDK 2.2.0 を `C:\tools\pico-sdk`、コンパイラ 14.3 を `C:\tools\arm-gnu-toolchain-14.3.rel1` に入れてあります。
-[firmware/build.ps1](firmware/build.ps1) はこの場所を既定値として使います。
+Pico SDK 2.2.0 とコンパイラ（Arm GNU Toolchain 14.3）を使います。
+[firmware/build.ps1](firmware/build.ps1) は、SDK が `C:\tools\pico-sdk`、コンパイラが `C:\tools\arm-gnu-toolchain-14.3.rel1` にあるものとして動きます。別の場所にあるときは `-SdkPath` と `-ToolchainBin` で指定してください。
 
 ```powershell
 .\firmware\build.ps1                   # Pico (RP2040)  → firmware/build/pico_stream.uf2
@@ -89,7 +118,7 @@ USB や Pico の処理が追いつかないときは、まず1フレームの大
 
 `-FastClock` は SDK 公式の `PICO_USE_FASTEST_SUPPORTED_CLOCK` を有効にします。
 RP2040 は SDK 2.1.1 から、コア電圧 1.15V 以上での 200MHz 動作が公式に認定されており、電圧は SDK が起動時に自動で上げます。
-Pico 2（RP2350）は保証上限が標準と同じ 150MHz なので変わりません。
+Pico 2（RP2350）は保証上限が標準と同じ 150MHz なので変わりません。Pico 2 用のビルドは実機で動作を確認していません。
 純正 Pico 以外のボードでは、フラッシュメモリが 100MHz 読み出しに対応していないと起動しないことがあります。
 
 `-Ram` は SDK の `copy_to_ram` 方式です。起動時にプログラム全体をフラッシュから RAM へコピーし、RAM 上で実行します。
@@ -99,6 +128,16 @@ RAM 使用量は RP2040 で 256KB 中 約243KB です（受信枠 96KB、デコ�
 
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
 2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。
+
+### 配布用の zip を作る
+
+```powershell
+.\release.ps1   # → dist/pico-stream-<版番号>.zip
+```
+
+`.uf2` 3種類を最初からビルドし、`stream.py`、README、ライセンス文と一緒に zip にまとめます。
+版番号は [firmware/CMakeLists.txt](firmware/CMakeLists.txt) の `project(pico_stream VERSION ...)` で決まります。タグは `v<版番号>` にしてください。
+コミットしていない変更が残っていると、zip を作らずに止まります。
 
 ## PC側
 
@@ -136,9 +175,9 @@ Pico は y が画面の上半分（y < 120）のデータをコア1、それ以�
 |---|---|
 | 無圧縮 | `"PSF1"` + x, y, w, h（各 u16 LE）+ w×h×2 バイト（RGB565 BE）。PC は1フレームを帯に分けて送る |
 | JPEG | `"PSJ1"` + x, y（各 u16 LE）+ 長さ（u32 LE）+ ベースライン JPEG（4:2:0 と、`"PSJ2"` では 4:4:4 も。ほかの形式はエラーとして数え、描かない）。`"PSJ1"` は16bit、`"PSJ2"` は18bitカラーで表示する。画面の下にはみ出した部分は描かない |
-| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 chroma=444 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
+| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 fw=1.0.0 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 chroma=444 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
 
-PC は問い合わせの応答に `depth=18` と `chroma=444` があるかを調べ、ファームウェアが 18bit と 4:4:4 に対応しているかを確かめます。どちらもない古いファームウェアには 16bit、4:2:0 で送ります。
+PC は問い合わせの応答に `depth=18` と `chroma=444` があるかを調べ、ファームウェアが 18bit と 4:4:4 に対応しているかを確かめます。どちらもない古いファームウェアには 16bit、4:2:0 で送ります。`fw=` はファームウェアの版番号です。
 
 メッセージの合間の 0x00 は読み飛ばします。
 Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か「64バイト未満の短いパケットが来る」まで終わりません。
@@ -202,13 +241,15 @@ python firmware/test/run_device_test.py            # 書き込んだ後に実行
 ただし `firmware/src/jpeg420.c` と `jpeg420_m0.S` は、IDCT の計算式と色変換の定数を [bitbank2/JPEGDEC](https://github.com/bitbank2/JPEGDEC) に合わせているため、Apache License 2.0 です（[LICENSES/JPEGDEC-Apache-2.0.txt](LICENSES/JPEGDEC-Apache-2.0.txt)）。
 
 依存ライブラリのライセンスは次のとおりです。いずれもこのリポジトリには含まれず、ビルド時や `pip install` で取得します。
-ビルドした `.uf2` には上記のデコーダ・Pico SDK・TinyUSB が組み込まれるため、`.uf2` を配布するときはこれらの著作権表示とライセンス文も添えてください。
+ビルドした `.uf2` には上記のデコーダと、表で「`.uf2` に入る」としたライブラリが組み込まれます。`.uf2` を配布するときはこれらの著作権表示とライセンス文も添えてください。
+全文は [LICENSES](LICENSES) にあり、配布用の zip には1つにまとめた `LICENSES.txt` が入ります。
 
-| ライブラリ | ライセンス |
-|---|---|
-| [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) | BSD-3-Clause |
-| [TinyUSB](https://github.com/hathach/tinyusb)（Pico SDK 同梱） | MIT |
-| [pyserial](https://github.com/pyserial/pyserial)（PC側） | BSD-3-Clause |
-| [Pillow](https://github.com/python-pillow/Pillow)（PC側） | MIT-CMU（HPND） |
+| ライブラリ | ライセンス | `.uf2` に入る |
+|---|---|---|
+| [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) | BSD-3-Clause（`printf` は MIT） | ○ |
+| [TinyUSB](https://github.com/hathach/tinyusb)（Pico SDK 同梱） | MIT | ○ |
+| [newlib](https://sourceware.org/newlib/)（コンパイラ同梱の C ライブラリ） | BSD 系 | ○ |
+| [pyserial](https://github.com/pyserial/pyserial)（PC側） | BSD-3-Clause | |
+| [Pillow](https://github.com/python-pillow/Pillow)（PC側） | MIT-CMU（HPND） | |
 
 PC側が呼び出す ffmpeg は外部コマンドとして実行するだけで、このリポジトリには含まれません。
