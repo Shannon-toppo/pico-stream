@@ -14,7 +14,8 @@
 #include "pico/stdio_usb.h"
 
 void portable_init(void);
-int portable_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const jpeg420_sink_t *sink);
+int portable_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, jpeg420_format_t format,
+                    const jpeg420_sink_t *sink);
 
 static int failures;
 
@@ -25,6 +26,7 @@ static uint8_t master[JPG_MAX + 2048] __attribute__((aligned(4)));
 static uint8_t work[JPG_MAX + 2048] __attribute__((aligned(4)));
 static jpeg420_t fast_decoder, portable_decoder;
 static uint32_t hash;
+static jpeg420_format_t format;
 
 static void span(void *ctx, int y, int *lo, int *hi) {
     (void)ctx;
@@ -32,27 +34,28 @@ static void span(void *ctx, int y, int *lo, int *hi) {
     *hi = 239;
 }
 
-static void draw(void *ctx, int x, int y, int w, uint16_t *px) {
+static void draw(void *ctx, int x, int y, int w, void *px) {
     (void)ctx;
     uint32_t h = hash ^ (uint32_t)(x | y << 10 | w << 20);
-    for (int i = 0; i < w * 16; i++) h = (h ^ px[i]) * 16777619u;
+    const uint16_t *p = px;
+    for (int i = 0; i < w * 8 * JPEG420_BYTES_PER_PIXEL(format); i++) h = (h ^ p[i]) * 16777619u;
     hash = h;
 }
 
-typedef int (*decode_fn)(jpeg420_t *, uint8_t *, uint32_t, int, const jpeg420_sink_t *);
+typedef int (*decode_fn)(jpeg420_t *, uint8_t *, uint32_t, int, jpeg420_format_t, const jpeg420_sink_t *);
 
 static uint32_t run(decode_fn decode, jpeg420_t *j, uint32_t len, int *err, uint32_t *us) {
     static const jpeg420_sink_t sink = {span, draw, NULL};
     memcpy(work, master, sizeof work);
     hash = 2166136261u;
     const uint32_t t = time_us_32();
-    *err = decode(j, work, len, 240, &sink);
+    *err = decode(j, work, len, 240, format, &sink);
     *us += time_us_32() - t;
     return hash;
 }
 
 static void test_decoder(int images) {
-    uint32_t rng = 20260101, us_fast = 0, us_portable = 0;
+    uint32_t rng = 20260101, us_fast[2] = {0}, us_portable[2] = {0};
     int same = 0, damaged = 0, refused = 0, skipped = 0;
     jpeg420_init();
     portable_init();
@@ -68,22 +71,25 @@ static void test_decoder(int images) {
         if (damage) len = jm_damage(&rng, master, len), damaged++;
         for (uint32_t k = len; k < sizeof master; k++) master[k] = (uint8_t)jm_rand(&rng);
         int err_fast, err_portable;
-        const uint32_t a = run(jpeg420_decode, &fast_decoder, len, &err_fast, &us_fast);
-        const uint32_t b = run(portable_decode, &portable_decoder, len, &err_portable, &us_portable);
+        format = i / 2 & 1 ? JPEG420_RGB888 : JPEG420_RGB565;
+        const uint32_t a = run(jpeg420_decode, &fast_decoder, len, &err_fast, &us_fast[format]);
+        const uint32_t b = run(portable_decode, &portable_decoder, len, &err_portable, &us_portable[format]);
         if (err_fast) refused++;
         if (a == b && err_fast == err_portable && (damage || err_fast == JPEG420_OK)) {
             same++;
             continue;
         }
         failures++;
-        printf("FAILED image %d (%dx%d restart %d style %d tables %d seed %lu%s): errors %d and %d, hashes %08lX and %08lX\n",
-               i, s.width, s.height, s.restart, s.style, s.tables, (unsigned long)s.seed, damage ? ", damaged" : "",
+        printf("FAILED image %d (%s %dx%d restart %d style %d tables %d seed %lu%s): errors %d and %d, hashes %08lX and %08lX\n",
+               i, format == JPEG420_RGB888 ? "RGB888" : "RGB565", s.width, s.height, s.restart, s.style, s.tables, (unsigned long)s.seed, damage ? ", damaged" : "",
                err_fast, err_portable, (unsigned long)a, (unsigned long)b);
         if (failures > 5) return;
     }
     printf("decoder: %d images identical to the C version (%d of them damaged, %d refused, %d too large to test)\n", same,
            damaged, refused, skipped);
-    printf("decoder: %lu ms, C version %lu ms\n", (unsigned long)(us_fast / 1000), (unsigned long)(us_portable / 1000));
+    for (int f = 0; f < 2; f++)
+        printf("decoder: %s %lu ms, C version %lu ms\n", f ? "RGB888" : "RGB565", (unsigned long)(us_fast[f] / 1000),
+               (unsigned long)(us_portable[f] / 1000));
 }
 
 // ------------------------------------------------------------------ SPI link
@@ -165,6 +171,13 @@ static void test_link(int writes, int bursts) {
         printf("SPI: SKIPPED, this panel module cannot be read back\n");
         lcd_init();
         return;
+    }
+    static const uint8_t formats[] = {COLMOD_18BIT, COLMOD_16BIT};
+    for (int i = 0; i < 2; i++) {  // 3Ah appears in the lower bits of 0Ch
+        cmd_locked(0x3A, &formats[i], 1);
+        if ((read_register(0x0C) & 7) == formats[i]) continue;
+        failures++;
+        printf("FAILED: the panel does not accept pixel format %02Xh\n", formats[i]);
     }
     for (int i = 0; i < writes; i++) {
         const uint8_t v = (uint8_t)jm_rand(&rng);

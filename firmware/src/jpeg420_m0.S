@@ -624,11 +624,15 @@ rows_c8:
     .ltorg
 
 // ============================================================================
-// void jpeg420_rows_y(const int32_t *work, uint16_t *out, uint32_t flags,
-//                     const uint16_t *const (*rgb)[3], uint32_t stride)
+// void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags,
+//                        const uint8_t *const (*rgb)[3], uint32_t stride)
+// void jpeg420_rows_y888(the same)
 //   [sp] out  [sp, #4] end of work  [sp, #8] work  [sp, #12] rgb  [sp, #16] stride
+//
+// Both come from the macro ROWS_Y and differ only in how a pixel is written.
 // ============================================================================
-.macro PIXEL off        // r5 = sample
+// Pixel number n of the row: r5 = sample, r2 r3 r4 = tables, r1 = out.
+.macro PIXEL565 n
     lsrs r5, #8
     lsls r5, #1
     ldrh r6, [r2, r5]
@@ -636,33 +640,43 @@ rows_c8:
     orrs r6, r7
     ldrh r7, [r4, r5]
     orrs r6, r7
-    strh r6, [r1, #\off]
+    strh r6, [r1, #(\n * 2)]
 .endm
 
-.macro LUMA_OUT
+.macro PIXEL888 n
+    lsrs r5, #8
+    ldrb r6, [r2, r5]
+    strb r6, [r1, #(\n * 3)]
+    ldrb r6, [r3, r5]
+    strb r6, [r1, #(\n * 3 + 1)]
+    ldrb r6, [r4, r5]
+    strb r6, [r1, #(\n * 3 + 2)]
+.endm
+
+.macro LUMA_OUT pixel
     push {r2, r4, r5, r6}
     ldr r1, [sp, #16]
     ldr r0, [sp, #28]
     ldmia r0!, {r2-r4}  // where this chroma sample's Y starts in the R, G, B tables
     mov r5, r9
-    PIXEL 0
+    \pixel 0
     mov r5, r10
-    PIXEL 2
+    \pixel 1
     ldmia r0!, {r2-r4}
     mov r5, r11
-    PIXEL 4
+    \pixel 2
     mov r5, r12
-    PIXEL 6
+    \pixel 3
     ldmia r0!, {r2-r4}
     ldr r5, [sp, #8]
-    PIXEL 8
+    \pixel 4
     ldr r5, [sp, #4]
-    PIXEL 10
+    \pixel 5
     ldmia r0!, {r2-r4}
     ldr r5, [sp, #12]
-    PIXEL 12
+    \pixel 6
     ldr r5, [sp, #0]
-    PIXEL 14
+    \pixel 7
     add sp, #16
     ldr r2, [sp, #16]
     adds r1, r2
@@ -686,7 +700,8 @@ rows_c8:
 9:
 .endm
 
-FUNC jpeg420_rows_y
+.macro ROWS_Y name, pixel
+FUNC \name
     SAVE_ALL
     ldr r7, [sp, #36]   // stride
     movs r5, r3
@@ -701,38 +716,42 @@ FUNC jpeg420_rows_y
     str r5, [sp, #12]
     str r7, [sp, #16]
     cmp r3, #4
-    blo rows_y2
+    blo \name\()_2
     beq 1f
-    b rows_y8
-1:  b rows_y4
-rows_y2:
+    b \name\()_8
+1:  b \name\()_4
+\name\()_2:
     ldmia r0!, {r3, r4}
     IDCT2
     BUTTERFLY
-    LUMA_OUT
-    NEXT_LUMA_ROW rows_y2
-rows_y_end:
+    LUMA_OUT \pixel
+    NEXT_LUMA_ROW \name\()_2
+\name\()_end:
     add sp, #20
     RESTORE_ALL
     .ltorg
-rows_y4:
+\name\()_4:
     ldmia r0!, {r3-r6}
     IDCT4
     BUTTERFLY
-    LUMA_OUT
-    NEXT_LUMA_ROW rows_y4
-    b rows_y_end
+    LUMA_OUT \pixel
+    NEXT_LUMA_ROW \name\()_4
+    b \name\()_end
     .ltorg
-rows_y8:
+\name\()_8:
     IDCT8
     BUTTERFLY
-    LUMA_OUT
-    NEXT_LUMA_ROW rows_y8
-    b rows_y_end
+    LUMA_OUT \pixel
+    NEXT_LUMA_ROW \name\()_8
+    b \name\()_end
     .ltorg
+.endm
+
+    ROWS_Y jpeg420_rows_y565, PIXEL565
+    ROWS_Y jpeg420_rows_y888, PIXEL888
 
 // ============================================================================
-// void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint16_t *(*rgb)[3],
+// void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint8_t *(*rgb)[3],
 //                     const cb_entry_t *cb, const cr_entry_t *cr)
 // ============================================================================
 FUNC jpeg420_chroma
@@ -758,7 +777,7 @@ FUNC jpeg420_chroma
     bne 1b
     pop {r4-r7, pc}
 
-// void jpeg420_chroma_fill(const uint16_t *(*rgb)[3], const uint16_t *const entry[3])
+// void jpeg420_chroma_fill(const uint8_t *(*rgb)[3], const uint8_t *const entry[3])
 FUNC jpeg420_chroma_fill
     push {r4, lr}
     ldmia r1!, {r2-r4}

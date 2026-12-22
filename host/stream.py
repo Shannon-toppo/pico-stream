@@ -30,10 +30,12 @@ import time
 W = H = 240
 RAW_FRAME_BYTES = W * H * 2
 MAGIC_RAW = b"PSF1"
-MAGIC_JPEG = b"PSJ1"
+MAGIC_JPEG = b"PSJ1"  # shown with 16 bits per pixel
+MAGIC_JPEG18 = b"PSJ2"  # shown with 18 bits per pixel
 MAGIC_INFO = b"PSI?"
 PICO_VID = 0x2E8A
 DEFAULT_MAX_PAYLOAD = 24576  # used only without a device (--null / --save)
+PIXELS_SENT = 48384  # per frame, those inside the round panel
 SPLIT_Y = 128  # top JPEG covers rows 0..127; a multiple of 16 (one 4:2:0 MCU row)
 
 
@@ -66,8 +68,26 @@ def raw_header(x: int, y: int, w: int, h: int) -> bytes:
     return MAGIC_RAW + struct.pack("<4H", x, y, w, h)
 
 
-def jpeg_header(x: int, y: int, length: int) -> bytes:
-    return MAGIC_JPEG + struct.pack("<2HI", x, y, length)
+def jpeg_header(x: int, y: int, length: int, deep_color: bool = False) -> bytes:
+    return (MAGIC_JPEG18 if deep_color else MAGIC_JPEG) + struct.pack("<2HI", x, y, length)
+
+
+def deep_color_max_fps(info: dict) -> float:
+    """Up to which frame rate 18-bit colour is safe: 90 % of what the SPI bus
+    can carry with 3 bytes per pixel (about 51 fps at 66.7 MHz)."""
+    spi_hz = int(info.get("spi", 66_666_666))
+    return 0.9 * spi_hz / (PIXELS_SENT * 24)
+
+
+def use_deep_color(args, info: dict) -> bool:
+    """Whether to show 18 instead of 16 bits per pixel: finer gradients, but
+    the Pico needs 1.5 times as long to send a frame to the LCD."""
+    supported = args.codec == "jpeg" and info.get("depth") == "18"
+    if args.color == "18" and not supported:
+        sys.exit("--color 18 needs --codec jpeg and a Pico with the current pico_stream.uf2.")
+    if args.color == "auto":
+        return supported and not args.benchmark and args.fps <= deep_color_max_fps(info)
+    return args.color == "18"
 
 
 def parse_info(line: str) -> dict:
@@ -88,7 +108,7 @@ def parse_info(line: str) -> dict:
 
 class NullSink:
     name = "null (discarded)"
-    info = {"version": 3, "max": str(DEFAULT_MAX_PAYLOAD), "jpeg": "1", "dec": "2"}
+    info = {"version": 3, "max": str(DEFAULT_MAX_PAYLOAD), "jpeg": "1", "dec": "2", "depth": "18"}
 
     def write(self, data: bytes) -> None:
         pass
@@ -398,6 +418,9 @@ def main() -> None:
     ap.add_argument("--codec", choices=["jpeg", "raw"], default="jpeg", help="frame format (default jpeg)")
     ap.add_argument("--quality", type=int, default=5,
                     help="JPEG quality, 2 (best, larger) .. 31 (worst, smaller); default 5")
+    ap.add_argument("--color", choices=["auto", "16", "18"], default="auto",
+                    help="bits per pixel on the LCD: 18 has finer gradients but reaches only about 55 fps "
+                         "(default: 18 up to about --fps 50, otherwise and with --benchmark 16)")
     ap.add_argument("--split", type=int, choices=[1, 2], default=2,
                     help="JPEGs per frame: 2 = top/bottom halves decoded by both Pico cores (default)")
     ap.add_argument("--no-mask", action="store_true",
@@ -437,6 +460,8 @@ def main() -> None:
     # Raw frames are sent as strips that each fit one receive slot on the Pico.
     strip_rows = max(1, min(H, max_payload // (W * 2)))
 
+    deep_color = use_deep_color(args, info)
+
     pace = not args.benchmark
     drop = pace and not args.no_drop
     period = 1.0 / args.fps
@@ -451,7 +476,7 @@ def main() -> None:
             frames = ((f,) for f in frames)
     else:
         frames = RawFrames(proc.stdout)
-    mode = f"jpeg x{args.split}" if args.codec == "jpeg" else "raw"
+    mode = f"jpeg x{args.split}, {18 if deep_color else 16}-bit colour," if args.codec == "jpeg" else "raw"
     print(f"streaming {mode} to {sink.name}  (Ctrl+C to stop)")
 
     sent = dropped = too_big = 0
@@ -476,7 +501,7 @@ def main() -> None:
                 if any(len(part) > max_payload for part in frame):
                     too_big += 1
                     continue
-                packet = b"".join(jpeg_header(0, i * SPLIT_Y, len(part)) + part
+                packet = b"".join(jpeg_header(0, i * SPLIT_Y, len(part), deep_color) + part
                                   for i, part in enumerate(frame))
             else:
                 parts = []

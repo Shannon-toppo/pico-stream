@@ -130,6 +130,18 @@ int main(void) {
         assert(r.infos == 1 && r.frames == 2);
         assert(r.last.kind == PROTO_KIND_JPEG && r.last.len == 4321 && r.last.y == 128);
         assert(r.first == 0x35 && r.final == 0x36);
+        assert(!r.last.deep_color);
+
+        // 2b) the same header with the other magic asks for 18-bit colour
+        reset_pool();
+        proto_init(&p, acquire, NULL, SLOT, W, H);
+        n = put_jpeg(s, 0, 0, 777, 0x41);
+        s[3] = '2';
+        r = feed(&p, s, n, chunk);
+        assert(r.frames == 1 && r.last.kind == PROTO_KIND_JPEG && r.last.len == 777 && r.last.deep_color);
+        n = put_jpeg(s, 0, 128, 778, 0x43);  // and only for that payload
+        r = feed(&p, s, n, chunk);
+        assert(r.frames == 1 && r.last.len == 778 && !r.last.deep_color && p.resyncs == 0);
 
         // 3) bad headers are skipped: rect off screen, raw too big for a slot,
         //    JPEG longer than a slot; the valid payload after them still parses

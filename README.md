@@ -25,6 +25,10 @@ JPEG は既定で、1フレームを上下2枚（240×128 と 240×112）に分�
 SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハードウェア SPI では 50MHz）になり、ワードの間に隙間も入りません。
 コア1がフレームNの上半分をキューに積み終えた直後にコア0がフレームNの下半分を描き始め、その間にコア1は次フレームN+1の上半分を並列処理する（フェーズシフト並列同期）ことで、2コア並列を保ったまま中央（128行目）の継ぎ目を抑えています。
 
+色数は、再生の速さに合わせて `stream.py` が選びます（`--color` で固定もできます）。
+- **18bit（26万色）**：`--fps` が約50以下のときの既定です（境目は Pico の SPI クロックから計算し、`LCD_SPI_HZ` を下げると低くなります）。空や肌のなだらかな部分に出る色の段差が減ります。1画素3バイトで送るため、約56fpsが上限です。
+- **16bit（6.5万色）**：それより速いときと `--benchmark` の既定です。
+
 円形液晶の見えない四隅も利用しています。
 - **PC側**：JPEGの処理単位（16×16画素）のうち、丸ごと円の外にある24個（全体の10.7%）を黒く塗ってから圧縮します。
   中身のないブロックはデコードが軽くなり、JPEGも約5%小さくなります。
@@ -70,7 +74,7 @@ Pico 2（RP2350）は保証上限が標準と同じ 150MHz なので変わりま
 `-Ram` は SDK の `copy_to_ram` 方式です。起動時にプログラム全体をフラッシュから RAM へコピーし、RAM 上で実行します。
 フラッシュからの実行は 16KB のキャッシュ経由なので、RAM 実行にするとキャッシュミスがなくなります。
 JPEG デコーダの内側のループは、`-Ram` を付けなくても常に RAM で実行します。
-RAM 使用量は RP2040 で 256KB 中 約234KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
+RAM 使用量は RP2040 で 256KB 中 約241KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
 
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
 2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。
@@ -82,6 +86,8 @@ cd host
 pip install -r requirements.txt   # pyserial
 python stream.py video.mp4                      # JPEG で再生（COMポートは自動検出）
 python stream.py video.mp4 --quality 3          # 高画質（2〜31、小さいほど高画質でデータが大きい。既定5）
+python stream.py video.mp4 --fps 60             # 60fpsの動画（既定は30fpsに間引く。16bitカラーになる）
+python stream.py video.mp4 --color 16           # 色数を固定する（16 または 18）
 python stream.py video.mp4 --split 1            # 1フレーム1枚のJPEG（コア1だけでデコード）
 python stream.py video.mp4 --no-mask            # 四隅を黒く塗らない（四角い液晶向け）
 python stream.py video.mp4 --loop --fit pad
@@ -105,8 +111,8 @@ Pico は y が画面の上半分（y < 120）のデータをコア1、それ以�
 | 種類 | 内容 |
 |---|---|
 | 無圧縮 | `"PSF1"` + x, y, w, h（各 u16 LE）+ w×h×2 バイト（RGB565 BE）。PC は1フレームを帯に分けて送る |
-| JPEG | `"PSJ1"` + x, y（各 u16 LE）+ 長さ（u32 LE）+ ベースライン JPEG（4:2:0 のみ。ほかの形式はエラーとして数え、描かない）。画面の下にはみ出した部分は描かない |
-| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 sys=125MHz spi=... max=24576 jpeg=1 dec=2 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
+| JPEG | `"PSJ1"` + x, y（各 u16 LE）+ 長さ（u32 LE）+ ベースライン JPEG（4:2:0 のみ。ほかの形式はエラーとして数え、描かない）。`"PSJ1"` は16bit、`"PSJ2"` は18bitカラーで表示する。画面の下にはみ出した部分は描かない |
+| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
 
 メッセージの合間の 0x00 は読み飛ばします。
 Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か「64バイト未満の短いパケットが来る」まで終わりません。
@@ -147,7 +153,7 @@ PR と `master` へのプッシュでは、GitHub Actions が同じテストを�
 cd firmware/test
 gcc -O2 -fwrapv -I../src test_jpeg.c ../src/jpeg_frame.c ../src/jpeg420.c -o test_jpeg
 python ../../host/stream.py video.mp4 --save j.bin
-./test_jpeg j.bin out.rgb565be
+./test_jpeg j.bin out.rgb24        # 240x240、RGB 各8bit
 ```
 
 ### 実機

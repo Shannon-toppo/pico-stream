@@ -75,7 +75,7 @@ static void process(int core, int slot, void (*on_block)(void)) {
         lcd_blit_start(f->x, f->y, f->w, f->h, f->data);
         lcd_blit_finish();
     } else {
-        int err = jpeg_frame_show(core, f->data, f->len, f->x, f->y, on_block);
+        int err = jpeg_frame_show(core, f->data, f->len, f->x, f->y, f->deep_color, on_block);
         if (err) {
             st->jpeg_err++;
             st->last_err = (uint32_t)err;
@@ -147,7 +147,7 @@ static void send_info(void) {
     char line[384];
     int n = snprintf(
         line, sizeof line,
-        "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 frames=%lu shown=%lu "
+        "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 depth=18 frames=%lu shown=%lu "
         "c0=%lu c1=%lu avg_us=%lu spi_wait_us=%lu c0_avg_us=%lu c0_wait_us=%lu "
         "c1_avg_us=%lu c1_wait_us=%lu ram=%d jpeg_err=%lu last_err=%lu resyncs=%lu\n",
         LCD_W, LCD_H, CHIP_NAME, (unsigned long)(clock_get_hz(clk_sys) / 1000000),

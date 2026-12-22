@@ -17,6 +17,10 @@ void lcd_blit_start(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_
 // The same for native little-endian uint16_t pixels (16-bit SPI / DMA_SIZE_16).
 void lcd_blit_start16(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t *buf);
 
+// The same for 3 bytes per pixel, red first (8-bit SPI). The panel shows the
+// upper 6 bits of each: finer colours, but 1.5 times as long on the bus.
+void lcd_blit_start888(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t *buf);
+
 // Block until at most max_inflight of the calling core's blits are still queued
 // or being sent. Does not wait for the other core's blits. A core that uses N
 // buffers in turn calls lcd_blit_wait(N - 1) before it fills the next one.

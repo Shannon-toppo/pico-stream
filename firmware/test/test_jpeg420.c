@@ -71,10 +71,11 @@ static void expect_mcu(void *ctx, int mx, int my, const int16_t level[6][64]) {
 
 // ------------------------------------------------------------ decoder's side
 
-static uint16_t got[MAX][MAX];
+static jpeg420_format_t format;  // the one under test
+static uint32_t got[MAX][MAX];   // RGB565 or 0xRRGGBB
 static uint8_t drawn[MAX][MAX];
 static int span_lo, span_hi, draws;
-static uint16_t *recent[JPEG420_BUFFERS - 1];
+static const uint8_t *recent[8];
 
 static void span(void *ctx, int y, int *lo, int *hi) {
     CHECK(ctx == got && y % 16 == 0, "span(%d)", y);
@@ -82,26 +83,37 @@ static void span(void *ctx, int y, int *lo, int *hi) {
     *hi = span_hi;
 }
 
-static void draw(void *ctx, int x, int y, int w, uint16_t *px) {
+static void draw(void *ctx, int x, int y, int w, void *px) {
+    const uint8_t *const p8 = px;
+    const uint16_t *const p16 = px;
+    const int size = w * 16 * JPEG420_BYTES_PER_PIXEL(format), others = JPEG420_BUFFERS(format) - 1;
     CHECK(ctx == got, "context");
-    CHECK(x % 16 == 0 && y % 16 == 0 && w > 0 && w % 16 == 0 && w <= JPEG420_RUN_MCUS * 16, "run %d,%d w %d", x, y, w);
+    CHECK(x % 16 == 0 && y % 16 == 0 && w > 0 && w % 16 == 0 && w <= JPEG420_RUN_MCUS(format) * 16, "run %d,%d w %d", x,
+          y, w);
     CHECK(x >= 0 && x + w <= MAX && y >= 0 && y + 16 <= MAX, "run %d,%d w %d is outside", x, y, w);
-    for (int i = 0; i < JPEG420_BUFFERS - 1; i++) CHECK(px != recent[i], "buffer used again too soon");
-    recent[draws++ % (JPEG420_BUFFERS - 1)] = px;
-    for (int r = 0; r < 16; r++)
-        for (int c = 0; c < w; c++) {
-            got[y + r][x + c] = px[r * w + c];
-            drawn[y + r][x + c]++;
-        }
-    memset(px, 0x55, (size_t)w * 32);  // the callback may do that
+    CHECK(p8 >= dec.pixels && p8 + size <= dec.pixels + sizeof dec.pixels, "pixels outside the buffers");
+    for (int i = 0; i < others && i < draws; i++) {
+        const uint8_t *q = recent[(draws - 1 - i) % 8];
+        CHECK(p8 + size <= q || q + size <= p8, "buffer overlaps the one used %d runs ago", i + 1);
+    }
+    recent[draws++ % 8] = p8;
+    for (int i = 0; i < w * 16; i++) {
+        got[y + i / w][x + i % w] =
+            format == JPEG420_RGB565 ? p16[i] : (uint32_t)(p8[i * 3] << 16 | p8[i * 3 + 1] << 8 | p8[i * 3 + 2]);
+        drawn[y + i / w][x + i % w]++;
+    }
+    memset(px, 0x55, (size_t)size);  // the callback may do that
 }
 
-static int decode(uint32_t len, int max_h) {
+static int decode_at(uint8_t *data, uint32_t len, int max_h) {
     const jpeg420_sink_t sink = {span, draw, got};
     memset(got, 0, sizeof got);
     memset(drawn, 0, sizeof drawn);
-    return jpeg420_decode(&dec, jpg, len, max_h, &sink);
+    if (dec.format != format) draws = 0;
+    return jpeg420_decode(&dec, data, len, max_h, format, &sink);
 }
+
+static int decode(uint32_t len, int max_h) { return decode_at(jpg, len, max_h); }
 
 static uint32_t make(const jm_spec_t *s, jm_mcu_fn fn) {
     const uint32_t len = jm_make(s, jpg, sizeof jpg - 2048, fn, NULL);
@@ -111,9 +123,11 @@ static uint32_t make(const jm_spec_t *s, jm_mcu_fn fn) {
 
 // ------------------------------------------------------------ tests
 
-// Distance of an RGB565 pixel from the exact colour, beyond the rounding to 5/6 bits.
-static double pixel_error(uint16_t p, const double *w) {
-    const double lo[3] = {(p >> 11) * 8, (p >> 5 & 63) * 4, (p & 31) * 8}, step[3] = {8, 4, 8};
+// Distance of a pixel from the exact colour, beyond the rounding to its number of bits.
+static double pixel_error(uint32_t p, const double *w) {
+    const double lo5[3] = {(p >> 11) * 8, (p >> 5 & 63) * 4, (p & 31) * 8}, step5[3] = {8, 4, 8};
+    const double lo8[3] = {p >> 16, p >> 8 & 255, p & 255}, step8[3] = {1, 1, 1};
+    const double *lo = format == JPEG420_RGB565 ? lo5 : lo8, *step = format == JPEG420_RGB565 ? step5 : step8;
     double e = 0;
     for (int c = 0; c < 3; c++) {
         e = fmax(e, lo[c] - w[c]);
@@ -154,14 +168,14 @@ static void test_pixels(void) {
                 }
         printf("  %-6s blocks: error %.2f average, %.1f worst (of 255)\n", names[style], sum / n, worst);
         // The IDCT's multipliers have 8 fraction bits and the pixel is rounded twice.
-        CHECK(worst <= 4 && sum / n <= 0.2, "%s blocks are not accurate enough", names[style]);
+        CHECK(worst <= 4 && sum / n <= (format == JPEG420_RGB565 ? 0.2 : 0.9), "%s blocks are not accurate enough", names[style]);
     }
     printf("pixels: %d images OK\n", images);
 }
 
 // Only blocks that touch the visible columns are drawn, and they come out the same.
 static void test_visible_columns(void) {
-    static uint16_t full[MAX][MAX];
+    static uint32_t full[MAX][MAX];
     const jm_spec_t s = {240, 128, 0, JM_MIXED, JM_STANDARD, 77};
     span_lo = 0, span_hi = MAX - 1;
     CHECK(decode(make(&s, NULL), MAX) == JPEG420_OK, "full image");
@@ -197,14 +211,13 @@ static void test_max_height(void) {
 // The decoder has to move the data to an even address: the Cortex-M0+ faults on
 // others, a PC does not, so look at the address itself.
 static void test_alignment(void) {
-    static uint16_t first[MAX][MAX];
+    static uint32_t first[MAX][MAX];
     const jm_spec_t s = {240, 64, 7, JM_MIXED, JM_STANDARD, 21};
-    const jpeg420_sink_t sink = {span, draw, got};
     span_lo = 0, span_hi = MAX - 1;
     for (int shift = 0; shift < 4; shift++) {
         const uint32_t len = make(&s, NULL);
         memmove(jpg + shift, jpg, len);
-        CHECK(jpeg420_decode(&dec, jpg + shift, len, MAX, &sink) == JPEG420_OK, "offset %d", shift);
+        CHECK(decode_at(jpg + shift, len, MAX) == JPEG420_OK, "offset %d", shift);
         CHECK((uintptr_t)dec.in.src % 2 == 0, "offset %d: data is read from an odd address", shift);
         if (shift == 0) memcpy(first, got, sizeof first);
         CHECK(memcmp(first, got, sizeof first) == 0, "offset %d gives another picture", shift);
@@ -259,7 +272,7 @@ static void test_refused(void) {
 // Whatever arrives, the decoder has to come back and to keep its promises to
 // the sink (checked in draw()). Afterwards it must still decode a good image.
 static void test_damaged(int runs) {
-    static uint16_t good[MAX][MAX];
+    static uint32_t good[MAX][MAX];
     const jm_spec_t check = {240, 128, 15, JM_MIXED, JM_STANDARD, 123};
     uint32_t rng = 4242;
     int refused = 0;
@@ -285,12 +298,16 @@ static void test_damaged(int runs) {
 int main(int argc, char **argv) {
     init_basis();
     jpeg420_init();
-    test_pixels();
-    test_visible_columns();
-    test_max_height();
-    test_alignment();
-    test_refused();
-    test_damaged(argc > 1 ? atoi(argv[1]) : 5000);
+    for (int f = 0; f < 2; f++) {
+        format = f ? JPEG420_RGB888 : JPEG420_RGB565;
+        printf("--- %s\n", f ? "RGB888" : "RGB565");
+        test_pixels();
+        test_visible_columns();
+        test_max_height();
+        test_alignment();
+        test_refused();
+        test_damaged(argc > 1 ? atoi(argv[1]) : 3000);
+    }
     printf("jpeg420 tests: OK\n");
     return 0;
 }

@@ -46,11 +46,12 @@ def build(name: str, tmp: Path) -> tuple[bool, str]:
 
 def stream_test(tmp: Path) -> tuple[bool, str]:
     report = []
-    for args in (["--quality", "5"], ["--quality", "2", "--split", "1"], ["--quality", "31", "--no-mask"]):
+    for args in (["--quality", "5"], ["--quality", "2", "--split", "1", "--color", "18"],
+                 ["--quality", "2", "--color", "18"], ["--quality", "31", "--no-mask"]):
         ok, out = run([sys.executable, "-B", STREAM, "testsrc", "--benchmark", "--max-frames", "30", *args,
                        "--save", tmp / "stream.bin"])
         if ok:
-            ok, out = run([tmp / "test_jpeg.exe", tmp / "stream.bin", tmp / "out.rgb565be", "300"])
+            ok, out = run([tmp / "test_jpeg.exe", tmp / "stream.bin", tmp / "out.rgb24", "300"])
         report.append(f"stream.py {' '.join(args)}:\n{out}")
         if not ok:
             return False, "\n".join(report)

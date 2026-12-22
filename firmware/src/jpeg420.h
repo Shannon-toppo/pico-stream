@@ -13,10 +13,18 @@ enum {
     JPEG420_ERR_DATA = 3,         // damaged or truncated picture data
 };
 
-// Pixels are produced in runs of up to this many 16x16 blocks (MCUs), into
-// this many buffers in turn (2.5 KB each).
-#define JPEG420_RUN_MCUS 5
-#define JPEG420_BUFFERS 4
+typedef enum {
+    JPEG420_RGB565,  // uint16_t per pixel, native byte order
+    JPEG420_RGB888,  // 3 bytes per pixel: red, green, blue
+} jpeg420_format_t;
+
+// Pixels are produced in runs of up to JPEG420_RUN_MCUS(format) 16x16 blocks
+// (MCUs), into JPEG420_BUFFERS(format) buffers in turn. Both formats share the
+// same 10 KB, so larger pixels get fewer and shorter buffers.
+#define JPEG420_BYTES_PER_PIXEL(format) ((format) == JPEG420_RGB888 ? 3 : 2)
+#define JPEG420_RUN_MCUS(format) ((format) == JPEG420_RGB888 ? 4 : 5)
+#define JPEG420_BUFFERS(format) ((format) == JPEG420_RGB888 ? 3 : 4)
+#define JPEG420_PIXEL_BYTES (4 * 5 * 16 * 16 * 2)
 
 // One Huffman table. Entry layout of fast[] (indexed by the next 9 bits):
 //   bits 31..16  coefficient value, when code and value bits fit in 9 bits
@@ -60,24 +68,25 @@ typedef struct {
     const uint16_t *end;
     jpeg420_comp_t comp[3];
     int width, height, restart;
-    int buf;  // which of pixels[] is next
+    jpeg420_format_t format;
+    int buf;  // which buffer in pixels[] is next
     int32_t coef[6][64];      // dequantised, column-major, all zero between MCUs
     int32_t work[64];         // between the two IDCT passes
     uint16_t cbcr[64][2];     // chroma samples * 8
-    const uint16_t *rgb[64][3];  // per chroma sample: where Y starts in the R, G, B tables
+    const uint8_t *rgb[64][3];   // per chroma sample: where Y starts in the R, G, B tables
     jpeg420_dq_t dq[3][64 + 16];  // 16 spare entries catch runs past the end
     jpeg420_huff_t huff[2][2];    // [DC, AC][table]
-    uint16_t pixels[JPEG420_BUFFERS][JPEG420_RUN_MCUS * 16 * 16] __attribute__((aligned(4)));
+    uint8_t pixels[JPEG420_PIXEL_BYTES] __attribute__((aligned(4)));
 } jpeg420_t;
 
 typedef struct {
     // Visible columns [*lo, *hi] of the image rows y .. y+15; empty if *hi < *lo.
     // Blocks outside are parsed but not decoded into pixels.
     void (*span)(void *ctx, int y, int *lo, int *hi);
-    // `w` x 16 RGB565 pixels at image position (x, y). The callback may modify
-    // them. It must not return before the buffer after this one (of the
-    // JPEG420_BUFFERS, also across images) is free to be written.
-    void (*draw)(void *ctx, int x, int y, int w, uint16_t *px);
+    // `w` x 16 pixels at image position (x, y). The callback may modify them. It
+    // must not return before the buffer after this one (of the JPEG420_BUFFERS,
+    // also across images) is free to be written.
+    void (*draw)(void *ctx, int x, int y, int w, void *px);
     void *ctx;
 } jpeg420_sink_t;
 
@@ -86,5 +95,7 @@ void jpeg420_init(void);
 
 // Decode a JPEG held in RAM. The data is modified in the process, and with
 // damaged data up to 1.5 KB after its end may be read (but not written).
-// Rows from max_h on are not decoded.
-int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const jpeg420_sink_t *sink);
+// Rows from max_h on are not decoded. When `format` is not the one of the last
+// image, all buffers must be free: they are divided up differently.
+int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, jpeg420_format_t format,
+                   const jpeg420_sink_t *sink);

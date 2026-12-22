@@ -35,13 +35,21 @@ static int range(int lo, int hi) { return lo + (int)(rnd() % (uint32_t)(hi - lo 
 
 // ------------------------------------------------------------------ fake panel
 
-static uint16_t gram[LCD_H][LCD_W];
+static uint32_t gram[LCD_H][LCD_W];  // 18 bits per pixel, 6 for each colour
 static bool cs_level = true, dc_level;
 static uint8_t command;
 static int params;
 static uint8_t args[4];
 static int win[4];  // x0, x1, y0, y1
-static int px_x, px_y, half = -1;
+static int px_x, px_y;
+static uint8_t px_bytes[3], colmod;
+static int px_have;
+
+static uint32_t from_565(uint16_t p) {  // the panel fills the missing low bits
+    const uint32_t r = p >> 11, g = p >> 5 & 63, b = p & 31;
+    return (r << 1 | r >> 4) << 12 | g << 6 | (b << 1 | b >> 4);
+}
+static uint32_t from_888(const uint8_t *p) { return (uint32_t)(p[0] >> 2 << 12 | p[1] >> 2 << 6 | p[2] >> 2); }
 static unsigned commands[256];
 
 static void panel_byte(uint8_t b) {
@@ -50,7 +58,7 @@ static void panel_byte(uint8_t b) {
         command = b;
         commands[b]++;
         params = 0;
-        half = -1;
+        px_have = 0;
         if (b == 0x2C) px_x = win[0], px_y = win[2];
         return;
     }
@@ -62,15 +70,16 @@ static void panel_byte(uint8_t b) {
             w[0] = args[0] << 8 | args[1];
             w[1] = args[2] << 8 | args[3];
         }
+    } else if (command == 0x3A) {
+        CHECK(b == 0x05 || b == 0x06, "unknown pixel format %02X", b);
+        colmod = b;
     } else if (command == 0x2C) {
-        if (half < 0) {
-            half = b;
-            return;
-        }
+        px_bytes[px_have++] = b;
+        if (px_have < (colmod == 0x06 ? 3 : 2)) return;
+        px_have = 0;
         CHECK(px_y <= win[3], "more pixels than fit the window");
         CHECK(px_x < LCD_W && px_y < LCD_H, "pixel outside the panel: %d,%d", px_x, px_y);
-        gram[px_y][px_x] = (uint16_t)(half << 8 | b);
-        half = -1;
+        gram[px_y][px_x] = colmod == 0x06 ? from_888(px_bytes) : from_565((uint16_t)(px_bytes[0] << 8 | px_bytes[1]));
         if (++px_x > win[1]) px_x = win[0], px_y++;
     }
 }
@@ -151,7 +160,7 @@ void gpio_init(uint pin) { (void)pin; }
 void gpio_set_dir(uint pin, bool out) { (void)pin, (void)out; }
 void gpio_put(uint pin, bool level) {
     if (pin == LCD_PIN_CS) {
-        CHECK(!level || half < 0, "deselected in the middle of a pixel");
+        CHECK(!level || px_have == 0, "deselected in the middle of a pixel");
         cs_level = level;
     }
     if (pin == LCD_PIN_DC) dc_level = level;
@@ -276,12 +285,13 @@ int spi_write_blocking(spi_inst_t *spi, const uint8_t *data, size_t len) {
 
 // ------------------------------------------------------------------ tests
 
-static uint16_t expected[LCD_H][LCD_W];
+static uint32_t expected[LCD_H][LCD_W];
 
 static void check_picture(const char *what) {
     for (int y = 0; y < LCD_H; y++)
         for (int x = 0; x < LCD_W; x++)
-            CHECK(gram[y][x] == expected[y][x], "%s: pixel %d,%d is %04X, not %04X", what, x, y, gram[y][x], expected[y][x]);
+            CHECK(gram[y][x] == expected[y][x], "%s: pixel %d,%d is %05X, not %05X", what, x, y,
+                  (unsigned)gram[y][x], (unsigned)expected[y][x]);
 }
 
 static void test_clock(void) {
@@ -304,21 +314,28 @@ static void test_clock(void) {
     printf("clock: OK\n");
 }
 
-// Both cores draw blocks into a random picture, each from four buffers that it
+// Both cores draw blocks into a random picture, each from buffers that it
 // overwrites as soon as lcd_blit_wait() lets it, like the JPEG decoder does.
-static void test_two_cores(void) {
+// `deep`: percentage of blocks with 3 bytes per pixel.
+static void test_two_cores(int deep) {
     enum { BUFFERS = 4, PIXELS = 80 * 16 };
-    static uint16_t buf[2][BUFFERS][PIXELS];
-    int next[2] = {0};
-    for (int i = 0; i < 20000; i++) {
+    static uint8_t buf[2][BUFFERS][PIXELS * 3] __attribute__((aligned(4)));
+    static int next[2];
+    const unsigned colmods = commands[0x3A];
+    for (int i = 0; i < 10000; i++) {
         core = rnd() & 1;
-        uint16_t *b = buf[core][next[core]];
+        uint8_t *b = buf[core][next[core]];
         next[core] = (next[core] + 1) % BUFFERS;
         const int w = range(1, 80), h = range(1, 16), x = range(0, LCD_W - w);
         const int y = rnd() % 3 ? range(0, 14) * 16 : range(0, LCD_H - h);  // often the same rows again
-        for (int k = 0; k < w * h; k++) b[k] = (uint16_t)rnd();
-        for (int r = 0; r < h; r++) memcpy(&expected[y + r][x], b + r * w, (size_t)w * 2);
-        lcd_blit_start16((uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h, b);
+        const bool is888 = range(1, 100) <= deep;
+        for (int k = 0; k < PIXELS * 3; k += 4) *(uint32_t *)(void *)(b + k) = rnd();
+        for (int k = 0; k < w * h; k++)
+            expected[y + k / w][x + k % w] = is888 ? from_888(b + k * 3) : from_565(((uint16_t *)(void *)b)[k]);
+        if (is888)
+            lcd_blit_start888((uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h, b);
+        else
+            lcd_blit_start16((uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h, (uint16_t *)(void *)b);
         lcd_blit_wait(BUFFERS - 1);
     }
     core = 0, lcd_blit_finish();
@@ -326,7 +343,9 @@ static void test_two_cores(void) {
     CHECK(!dma.active, "transfers left");
     check_picture("two cores");
     CHECK(commands[0x2B] < commands[0x2A], "row addresses are sent even when they did not change");
-    printf("two cores: OK (%u transfers)\n", transfers);
+    if (deep == 0 || deep == 100)
+        CHECK(commands[0x3A] - colmods <= 1, "pixel format sent %u times without a change", commands[0x3A] - colmods);
+    printf("two cores, %d%% deep colour: OK\n", deep);
 }
 
 // 8-bit big-endian strips (raw mode) in between 16-bit blocks.
@@ -339,11 +358,11 @@ static void test_both_widths(void) {
         for (int k = 0; k < LCD_W * h; k++) {
             const uint16_t v = (uint16_t)rnd();
             strip[k * 2] = (uint8_t)(v >> 8), strip[k * 2 + 1] = (uint8_t)v;
-            expected[y + k / LCD_W][k % LCD_W] = v;
+            expected[y + k / LCD_W][k % LCD_W] = from_565(v);
         }
         lcd_blit_start(0, (uint16_t)y, LCD_W, (uint16_t)h, strip);
         const int bx = range(0, LCD_W - 64), by = range(0, LCD_H - 16);
-        for (int k = 0; k < 64 * 16; k++) expected[by + k / 64][bx + k % 64] = block[k] = (uint16_t)rnd();
+        for (int k = 0; k < 64 * 16; k++) expected[by + k / 64][bx + k % 64] = from_565(block[k] = (uint16_t)rnd());
         lcd_blit_start16((uint16_t)bx, (uint16_t)by, 64, 16, block);
         lcd_blit_finish();
     }
@@ -384,7 +403,9 @@ static void test_waiting(void) {
 
 int main(void) {
     test_clock();
-    test_two_cores();
+    test_two_cores(0);
+    test_two_cores(100);
+    test_two_cores(30);
     test_both_widths();
     test_waiting();
     printf("lcd tests (%s): OK\n", LCD_USE_PIO ? "PIO" : "hardware SPI");

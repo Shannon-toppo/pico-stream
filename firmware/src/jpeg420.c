@@ -26,19 +26,20 @@
 // Indexed by Y (0..255) plus a chroma offset (-227..227), so they also clamp.
 #define CLIP_LO 256
 #define CLIP_HI 512
-static uint16_t clip_r[CLIP_LO + CLIP_HI], clip_g[CLIP_LO + CLIP_HI], clip_b[CLIP_LO + CLIP_HI];
+static uint16_t clip_r[CLIP_LO + CLIP_HI], clip_g[CLIP_LO + CLIP_HI], clip_b[CLIP_LO + CLIP_HI];  // RGB565
+static uint8_t clip_8[CLIP_LO + CLIP_HI];  // RGB888, all channels
 
 // Chroma value -> start of the Y index in the tables above. Green depends on
 // both: the Cb part is a pointer, the Cr part an offset in bytes.
 typedef struct {
-    const uint16_t *g, *b;
+    const uint8_t *g, *b;
 } cb_entry_t;
 typedef struct {
-    const uint16_t *r;
+    const uint8_t *r;
     int32_t g;
 } cr_entry_t;
-static cb_entry_t cb_table[256];
-static cr_entry_t cr_table[256];
+static cb_entry_t cb_table[2][256];  // [format]
+static cr_entry_t cr_table[2][256];
 
 static const uint8_t zigzag[64] = {
     0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
@@ -69,13 +70,16 @@ void jpeg420_init(void) {
         clip_r[i] = (uint16_t)((v & 0xF8) << 8);
         clip_g[i] = (uint16_t)((v & 0xFC) << 3);
         clip_b[i] = (uint16_t)(v >> 3);
+        clip_8[i] = (uint8_t)v;
     }
     for (int i = 0; i < 256; i++) {
         const int d = i - 128;
-        cb_table[i].b = clip_b + CLIP_LO + ((7258 * d + 2048) >> 12);
-        cb_table[i].g = clip_g + CLIP_LO + ((-1409 * d + 1024) >> 12);
-        cr_table[i].r = clip_r + CLIP_LO + ((5742 * d + 2048) >> 12);
-        cr_table[i].g = 2 * ((-2925 * d + 1024) >> 12);
+        const int cb_b = CLIP_LO + ((7258 * d + 2048) >> 12), cb_g = CLIP_LO + ((-1409 * d + 1024) >> 12);
+        const int cr_r = CLIP_LO + ((5742 * d + 2048) >> 12), cr_g = (-2925 * d + 1024) >> 12;
+        cb_table[JPEG420_RGB565][i] = (cb_entry_t){(const uint8_t *)(clip_g + cb_g), (const uint8_t *)(clip_b + cb_b)};
+        cr_table[JPEG420_RGB565][i] = (cr_entry_t){(const uint8_t *)(clip_r + cr_r), cr_g * 2};
+        cb_table[JPEG420_RGB888][i] = (cb_entry_t){clip_8 + cb_g, clip_8 + cb_b};
+        cr_table[JPEG420_RGB888][i] = (cr_entry_t){clip_8 + cr_r, cr_g};
     }
 }
 
@@ -106,20 +110,26 @@ void jpeg420_columns(int32_t *coef, int32_t *work, uint32_t flags);
 // Second pass for a chroma block: 64 samples, clamped to 0..255, times 8,
 // written to every other element of out[].
 void jpeg420_rows_c(const int32_t *work, uint16_t *out, uint32_t flags);
-// Second pass for a Y block, straight to RGB565. `rgb` points at the block's
-// first chroma sample (each covers 2x2 pixels, 8 per row); `stride` in bytes.
-void jpeg420_rows_y(const int32_t *work, uint16_t *out, uint32_t flags,
-                    const uint16_t *const (*rgb)[3], uint32_t stride);
+// Second pass for a Y block, straight to RGB565 or RGB888. `rgb` points at the
+// block's first chroma sample (each covers 2x2 pixels, 8 per row); `stride` in
+// bytes.
+void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
+                       uint32_t stride);
+void jpeg420_rows_y888(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
+                       uint32_t stride);
 // Look both chroma blocks up in cb_table / cr_table.
-void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint16_t *(*rgb)[3], const cb_entry_t *cb,
+void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint8_t *(*rgb)[3], const cb_entry_t *cb,
                     const cr_entry_t *cr);
 // The same for a single colour: fill rgb[0..63] with one entry.
-void jpeg420_chroma_fill(const uint16_t *(*rgb)[3], const uint16_t *const entry[3]);
+void jpeg420_chroma_fill(const uint8_t *(*rgb)[3], const uint8_t *const entry[3]);
 
 #if USE_ASM
 // Offsets hard-coded in jpeg420_m0.S.
 _Static_assert(offsetof(jpeg420_huff_t, limit) == 2048 && offsetof(jpeg420_huff_t, offset) == 2080 &&
                    offsetof(jpeg420_huff_t, symbols) == 2112, "jpeg420_huff_t");
+_Static_assert(JPEG420_RUN_MCUS(JPEG420_RGB888) * JPEG420_BUFFERS(JPEG420_RGB888) * 768 <= JPEG420_PIXEL_BYTES &&
+                   JPEG420_RUN_MCUS(JPEG420_RGB565) * JPEG420_BUFFERS(JPEG420_RGB565) * 512 <= JPEG420_PIXEL_BYTES,
+               "pixels");
 _Static_assert(sizeof(jpeg420_dq_t) == 8 && offsetof(jpeg420_comp_t, pred) == 12, "jpeg420_comp_t");
 #else
 
@@ -273,33 +283,45 @@ void jpeg420_rows_c(const int32_t *work, uint16_t *out, uint32_t flags) {
     }
 }
 
-void jpeg420_rows_y(const int32_t *work, uint16_t *out, uint32_t flags,
-                    const uint16_t *const (*rgb)[3], uint32_t stride) {
+void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
+                       uint32_t stride) {
     const int n = used_columns(flags);
-    for (int r = 0; r < 8; r++, work += 8) {
+    for (int r = 0; r < 8; r++, work += 8, out += stride) {
         int32_t p[8];
         row(work, n, p);
         for (int i = 0; i < 8; i++) {
-            const uint16_t *const *t = rgb[i / 2];
-            out[i] = (uint16_t)(t[0][p[i]] | t[1][p[i]] | t[2][p[i]]);
+            const uint8_t *const *t = rgb[i / 2];
+            ((uint16_t *)out)[i] = (uint16_t)(((const uint16_t *)t[0])[p[i]] | ((const uint16_t *)t[1])[p[i]] |
+                                              ((const uint16_t *)t[2])[p[i]]);
         }
-        out += stride / 2;
         if (r & 1) rgb += 8;
     }
 }
 
-void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint16_t *(*rgb)[3], const cb_entry_t *cb,
+void jpeg420_rows_y888(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
+                       uint32_t stride) {
+    const int n = used_columns(flags);
+    for (int r = 0; r < 8; r++, work += 8, out += stride) {
+        int32_t p[8];
+        row(work, n, p);
+        for (int i = 0; i < 8; i++)
+            for (int c = 0; c < 3; c++) out[i * 3 + c] = rgb[i / 2][c][p[i]];
+        if (r & 1) rgb += 8;
+    }
+}
+
+void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint8_t *(*rgb)[3], const cb_entry_t *cb,
                     const cr_entry_t *cr) {
     for (int i = 0; i < 64; i++) {
         const cb_entry_t *b = cb + cbcr[i][0] / 8;
         const cr_entry_t *r = cr + cbcr[i][1] / 8;
         rgb[i][0] = r->r;
-        rgb[i][1] = b->g + r->g / 2;
+        rgb[i][1] = b->g + r->g;
         rgb[i][2] = b->b;
     }
 }
 
-void jpeg420_chroma_fill(const uint16_t *(*rgb)[3], const uint16_t *const entry[3]) {
+void jpeg420_chroma_fill(const uint8_t *(*rgb)[3], const uint8_t *const entry[3]) {
     for (int i = 0; i < 64; i++) memcpy(rgb[i], entry, sizeof rgb[i]);
 }
 
@@ -437,72 +459,81 @@ static uint8_t *unstuff(uint8_t *d, const uint8_t *s, const uint8_t *end) {
 // Y of a flat block, limited to what the colour tables cover.
 static inline int32_t flat_level(int32_t dc) { return clamp255(dc >> FRACTION); }
 
-// A block without AC coefficients: every pixel has the same Y.
-static void flat_y(int32_t dc, uint16_t *out, const uint16_t *const (*rgb)[3], uint32_t stride) {
-    const int32_t y = flat_level(dc);
-    for (int r = 0; r < 4; r++, rgb += 8) {
-        uint32_t *a = (uint32_t *)out, *b = (uint32_t *)((uint8_t *)out + stride);
-        for (int i = 0; i < 4; i++) {
-            const uint32_t p = (uint32_t)(rgb[i][0][y] | rgb[i][1][y] | rgb[i][2][y]);
-            *a++ = *b++ = p | p << 16;
+// Fill w x h pixels with one colour, given by Y and the tables of its chroma.
+// w must be 2 or a multiple of 4.
+static void fill(jpeg420_format_t format, uint8_t *out, int w, int h, uint32_t stride, const uint8_t *const rgb[3],
+                 int32_t y) {
+    if (format == JPEG420_RGB565) {
+        uint32_t p = (uint32_t)(((const uint16_t *)rgb[0])[y] | ((const uint16_t *)rgb[1])[y] |
+                                ((const uint16_t *)rgb[2])[y]);
+        p |= p << 16;
+        for (; h > 0; h--, out += stride)
+            for (int i = 0; i < w / 2; i++) ((uint32_t *)out)[i] = p;
+        return;
+    }
+    const uint32_t r = rgb[0][y], g = rgb[1][y], b = rgb[2][y];
+    if (w == 2) {
+        for (; h > 0; h--, out += stride) {
+            out[0] = out[3] = (uint8_t)r;
+            out[1] = out[4] = (uint8_t)g;
+            out[2] = out[5] = (uint8_t)b;
         }
-        out = (uint16_t *)((uint8_t *)out + 2 * stride);
+        return;
+    }
+    // Four pixels are three words.
+    const uint32_t p0 = r | g << 8 | b << 16 | r << 24, p1 = g | b << 8 | r << 16 | g << 24,
+                   p2 = b | r << 8 | g << 16 | b << 24;
+    for (; h > 0; h--, out += stride) {
+        uint32_t *o = (uint32_t *)out;
+        for (int i = 0; i < w / 4; i++, o += 3) o[0] = p0, o[1] = p1, o[2] = p2;
     }
 }
 
 // Turn six decoded blocks into 16x16 pixels.
-static void output_mcu(jpeg420_t *j, const uint32_t flags[6], uint16_t *out, uint32_t stride) {
+static void output_mcu(jpeg420_t *j, const uint32_t flags[6], uint8_t *out, uint32_t stride) {
+    const jpeg420_format_t format = j->format;
+    const uint32_t half = 8 * (uint32_t)JPEG420_BYTES_PER_PIXEL(format);  // 8 pixels in bytes
     for (int i = 0; i < 6; i++) j->coef[i][0] += DC_BIAS;
 
-    const uint16_t *flat[3];
-    const uint32_t chroma = flags[4] | flags[5];
-    if (chroma == 0) {
-        const cb_entry_t *b = &cb_table[clamp255(j->coef[4][0] >> FRACTION)];
-        const cr_entry_t *r = &cr_table[clamp255(j->coef[5][0] >> FRACTION)];
+    const uint8_t *flat[3];
+    const bool flat_chroma = (flags[4] | flags[5]) == 0;
+    if (flat_chroma) {
+        const cb_entry_t *b = &cb_table[format][clamp255(j->coef[4][0] >> FRACTION)];
+        const cr_entry_t *r = &cr_table[format][clamp255(j->coef[5][0] >> FRACTION)];
         flat[0] = r->r;
-        flat[1] = b->g + r->g / 2;
+        flat[1] = b->g + r->g;
         flat[2] = b->b;
         j->coef[4][0] = j->coef[5][0] = 0;
-        if ((flags[0] | flags[1] | flags[2] | flags[3]) == 0) {  // four plain 8x8 squares
-            for (int i = 0; i < 4; i += 2) {
-                const int32_t y0 = flat_level(j->coef[i][0]), y1 = flat_level(j->coef[i + 1][0]);
-                uint32_t p = (uint32_t)(flat[0][y0] | flat[1][y0] | flat[2][y0]);
-                uint32_t q = (uint32_t)(flat[0][y1] | flat[1][y1] | flat[2][y1]);
-                p |= p << 16;
-                q |= q << 16;
-                for (int r8 = 0; r8 < 8; r8++) {
-                    uint32_t *w = (uint32_t *)out;
-                    w[0] = p, w[1] = p, w[2] = p, w[3] = p;
-                    w[4] = q, w[5] = q, w[6] = q, w[7] = q;
-                    out = (uint16_t *)((uint8_t *)out + stride);
-                }
-                j->coef[i][0] = j->coef[i + 1][0] = 0;
-            }
-            return;
-        }
-        jpeg420_chroma_fill(j->rgb, flat);
+        if (flags[0] | flags[1] | flags[2] | flags[3]) jpeg420_chroma_fill(j->rgb, flat);
     } else {
         for (int i = 0; i < 2; i++) {
             jpeg420_columns(j->coef[4 + i], j->work, flags[4 + i]);
             jpeg420_rows_c(j->work, &j->cbcr[0][i], flags[4 + i]);
         }
-        jpeg420_chroma(j->cbcr, j->rgb, cb_table, cr_table);
+        jpeg420_chroma(j->cbcr, j->rgb, cb_table[format], cr_table[format]);
     }
 
     for (int i = 0; i < 4; i++) {
-        uint16_t *o = (uint16_t *)((uint8_t *)out + (i >> 1) * 8 * stride) + (i & 1) * 8;
-        const uint16_t *const(*rgb)[3] = (const uint16_t *const(*)[3]) & j->rgb[(i >> 1) * 32 + (i & 1) * 4];
-        if (flags[i] == 0) {
-            flat_y(j->coef[i][0], o, rgb, stride);
-            j->coef[i][0] = 0;
-        } else {
+        uint8_t *o = out + (uint32_t)(i >> 1) * 8 * stride + (uint32_t)(i & 1) * half;
+        const uint8_t *const(*rgb)[3] = (const uint8_t *const(*)[3]) & j->rgb[(i >> 1) * 32 + (i & 1) * 4];
+        if (flags[i]) {
             jpeg420_columns(j->coef[i], j->work, flags[i]);
-            jpeg420_rows_y(j->work, o, flags[i], rgb, stride);
+            (format == JPEG420_RGB565 ? jpeg420_rows_y565 : jpeg420_rows_y888)(j->work, o, flags[i], rgb, stride);
+            continue;
+        }
+        const int32_t y = flat_level(j->coef[i][0]);  // no AC coefficients: one Y for all 8x8 pixels
+        j->coef[i][0] = 0;
+        if (flat_chroma) {
+            fill(format, o, 8, 8, stride, flat, y);
+        } else {
+            for (int r = 0; r < 4; r++, rgb += 8, o += 2 * stride)
+                for (int c = 0; c < 4; c++) fill(format, o + (uint32_t)c * half / 4, 2, 2, stride, rgb[c], y);
         }
     }
 }
 
-int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const jpeg420_sink_t *sink) {
+int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, jpeg420_format_t format,
+                   const jpeg420_sink_t *sink) {
     const int start = parse_header(j, data, len);
     if (start < 0) return -start;
 
@@ -514,7 +545,13 @@ int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const j
     j->in.left = 16;
     j->in.src += 2;
     memset(j->coef, 0, sizeof j->coef);
+    if (j->format != format) {
+        j->format = format;
+        j->buf = 0;
+    }
 
+    const int max_run = JPEG420_RUN_MCUS(format);
+    const uint32_t mcu_bytes = 16 * (uint32_t)JPEG420_BYTES_PER_PIXEL(format);  // one row of an MCU
     const int cols = (j->width + 15) / 16;
     const int height = j->height < max_h ? j->height : max_h;
     int restart = j->restart;
@@ -527,9 +564,9 @@ int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const j
             const bool visible = x >= first && x <= last;
             if (visible) {
                 const int limit = last < cols - 1 ? last : cols - 1;
-                run = limit - x + 1 < JPEG420_RUN_MCUS ? limit - x + 1 : JPEG420_RUN_MCUS;
+                run = limit - x + 1 < max_run ? limit - x + 1 : max_run;
             }
-            uint16_t *const px = j->pixels[j->buf];
+            uint8_t *const px = j->pixels + (uint32_t)(j->buf * max_run) * 16 * mcu_bytes;
             for (int m = 0; m < run; m++) {
                 uint32_t flags[6];
                 if (j->restart && restart-- == 0) {
@@ -542,12 +579,12 @@ int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const j
                     flags[i] = jpeg420_block(&j->in, j->coef[i], &j->comp[i < 4 ? 0 : i - 3]);
                 if (j->in.src > j->end + 1) return JPEG420_ERR_DATA;
                 if (visible)
-                    output_mcu(j, flags, px + m * 16, (uint32_t)run * 32);
+                    output_mcu(j, flags, px + (uint32_t)m * mcu_bytes, (uint32_t)run * mcu_bytes);
                 else
                     memset(j->coef, 0, sizeof j->coef);
             }
             if (visible) {
-                j->buf = (j->buf + 1) % JPEG420_BUFFERS;
+                j->buf = (j->buf + 1) % JPEG420_BUFFERS(format);
                 sink->draw(sink->ctx, x * 16, y, run * 16, px);
             }
             x += run;

@@ -2,6 +2,7 @@
 //
 // Raw:    "PSF1" | x:u16le | y:u16le | w:u16le | h:u16le | w*h*2 bytes RGB565 big-endian
 // JPEG:   "PSJ1" | x:u16le | y:u16le | len:u32le          | len bytes baseline JPEG
+//         "PSJ2"   the same, but shown with 18 instead of 16 bits per pixel
 // Info:   "PSI?"  -> Pico answers one text line ("PSTREAM ...\n")
 // Zero bytes between messages are padding and ignored (the PC adds one when a
 // write would otherwise be an exact multiple of the 64-byte USB packet size).
@@ -34,6 +35,7 @@ typedef struct {
     uint8_t *data;
     uint32_t len;
     uint16_t x, y, w, h;      // w/h are 0 for JPEG (taken from the image)
+    bool deep_color;          // JPEG only: show it with 18 bits per pixel
 } proto_frame_t;
 
 // Return a free slot index and its buffer, or -1 if none is free right now
