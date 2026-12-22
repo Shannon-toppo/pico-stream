@@ -1,0 +1,89 @@
+// Baseline 4:2:0 JPEG decoder for small images, written for the Cortex-M0+.
+//
+// It handles exactly what stream.py sends: 8-bit baseline (SOF0), one
+// interleaved scan, three components with 2x2,1x1,1x1 sampling, optional
+// restart markers. Anything else is refused with an error.
+#pragma once
+#include <stdint.h>
+
+enum {
+    JPEG420_OK = 0,
+    JPEG420_ERR_FORMAT = 1,       // not a JPEG, or a damaged header
+    JPEG420_ERR_UNSUPPORTED = 2,  // a valid JPEG of a kind this decoder does not do
+    JPEG420_ERR_DATA = 3,         // damaged or truncated picture data
+};
+
+// Pixels are produced in runs of up to this many 16x16 blocks (MCUs), into
+// this many buffers in turn (2.5 KB each).
+#define JPEG420_RUN_MCUS 5
+#define JPEG420_BUFFERS 4
+
+// One Huffman table. Entry layout of fast[] (indexed by the next 9 bits):
+//   bits 31..16  coefficient value, when code and value bits fit in 9 bits
+//   bits 15..8   zero run * 8 (value != 0), or the run/size symbol (value == 0)
+//   bits 7..0    number of bits to consume (0 = code longer than 9 bits)
+typedef struct {
+    uint32_t fast[512];
+    uint32_t limit[8];   // for code lengths 10..16: end of the codes, left-aligned to 16 bits
+    int32_t offset[8];   // for code lengths 10..16: index into symbols[] minus the first code
+    uint8_t symbols[256];
+} jpeg420_huff_t;
+
+// Dequantisation in zigzag order. `where` holds the byte offset into the
+// coefficient block (bits 7..0, column-major) and flags that are OR-ed together
+// while a block is decoded, telling the IDCT which parts are empty:
+//   bits 8..15   column has a coefficient in rows 1..7
+//   bits 16..23  column has a coefficient in rows 4..7
+//   bits 24..30  columns 1..7 have a coefficient in row 0
+//   bit 31       last coefficient reached
+typedef struct {
+    int32_t quant;
+    uint32_t where;
+} jpeg420_dq_t;
+
+typedef struct {
+    const jpeg420_dq_t *dq;
+    const jpeg420_huff_t *dc, *ac;
+    int32_t pred;  // previous DC value
+} jpeg420_comp_t;
+
+typedef struct {
+    uint32_t bits;        // next bits, left-aligned
+    int32_t left;         // number of valid bits - 16 (>= 0 between symbols)
+    const uint16_t *src;  // next 16 bits, big-endian
+} jpeg420_bits_t;
+
+typedef struct {
+    // --- used by jpeg420_m0.S -------------------------------------------------
+    jpeg420_bits_t in;
+    // --- C only ---------------------------------------------------------------
+    const uint16_t *end;
+    jpeg420_comp_t comp[3];
+    int width, height, restart;
+    int buf;  // which of pixels[] is next
+    int32_t coef[6][64];      // dequantised, column-major, all zero between MCUs
+    int32_t work[64];         // between the two IDCT passes
+    uint16_t cbcr[64][2];     // chroma samples * 8
+    const uint16_t *rgb[64][3];  // per chroma sample: where Y starts in the R, G, B tables
+    jpeg420_dq_t dq[3][64 + 16];  // 16 spare entries catch runs past the end
+    jpeg420_huff_t huff[2][2];    // [DC, AC][table]
+    uint16_t pixels[JPEG420_BUFFERS][JPEG420_RUN_MCUS * 16 * 16] __attribute__((aligned(4)));
+} jpeg420_t;
+
+typedef struct {
+    // Visible columns [*lo, *hi] of the image rows y .. y+15; empty if *hi < *lo.
+    // Blocks outside are parsed but not decoded into pixels.
+    void (*span)(void *ctx, int y, int *lo, int *hi);
+    // `w` x 16 RGB565 pixels at image position (x, y). The callback may modify
+    // them. It must not return before the buffer after this one (of the
+    // JPEG420_BUFFERS, also across images) is free to be written.
+    void (*draw)(void *ctx, int x, int y, int w, uint16_t *px);
+    void *ctx;
+} jpeg420_sink_t;
+
+// Fill the shared colour tables. Call once before decoding.
+void jpeg420_init(void);
+
+// Decode a JPEG held in RAM. The data is modified in the process.
+// Rows from max_h on are not decoded.
+int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const jpeg420_sink_t *sink);

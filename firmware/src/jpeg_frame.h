@@ -15,6 +15,7 @@ void jpeg_frame_init(void);
 // one core at a time.
 // on_block (may be NULL) is called after each block of pixels has been handed
 // to the LCD, so a core can do other work (e.g. service USB) while decoding.
-// Returns 0 on success, otherwise a JPEGDEC error code (or -1).
-// Returns only after the last pixels have been sent to the panel.
+// Returns 0 on success, otherwise a JPEG420_ERR_* code (see jpeg420.h).
+// The last pixels may still be on their way to the panel when it returns; they
+// go out before anything that is drawn later, by either core.
 int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, void (*on_block)(void));

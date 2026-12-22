@@ -16,7 +16,6 @@
 
 #include "config.h"
 #include "hardware/clocks.h"
-#include "hardware/spi.h"
 #include "hardware/sync.h"
 #include "jpeg_frame.h"
 #include "lcd.h"
@@ -40,9 +39,10 @@ static proto_t proto;
 
 // Payloads core 0 decodes itself, in arrival order (core 0 only).
 // Each entry records how many jobs had been sent to core 1 before it, so core 0
-// waits until core 1 finishes that frame's top half (y=0..127) before drawing
-// the bottom half (y=128..239), eliminating the mid-screen seam while both
-// cores stay overlapped on adjacent frames (top N+1 alongside bottom N).
+// waits until core 1 has queued all of that frame's top half (y=0..127) for the
+// LCD before it draws the bottom half (y=128..239). Blits go out in the order
+// they were queued, so this eliminates the mid-screen seam while both cores
+// stay overlapped on adjacent frames (top N+1 alongside bottom N).
 static int q0[NSLOTS];
 static uint32_t q0_c1_seq[NSLOTS];
 static unsigned q0_head, q0_count;
@@ -151,7 +151,7 @@ static void send_info(void) {
         "c0=%lu c1=%lu avg_us=%lu spi_wait_us=%lu c0_avg_us=%lu c0_wait_us=%lu "
         "c1_avg_us=%lu c1_wait_us=%lu ram=%d jpeg_err=%lu last_err=%lu resyncs=%lu\n",
         LCD_W, LCD_H, CHIP_NAME, (unsigned long)(clock_get_hz(clk_sys) / 1000000),
-        (unsigned)spi_get_baudrate(LCD_SPI), (unsigned)SLOT_SIZE,
+        (unsigned)lcd_bus_hz(), (unsigned)SLOT_SIZE,
         (unsigned long)proto.frames, (unsigned long)shown,
         (unsigned long)c0, (unsigned long)c1,
         (unsigned long)avg_us, (unsigned long)wait_us,

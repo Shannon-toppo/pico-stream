@@ -1,10 +1,16 @@
 #include "lcd.h"
 
 #include "config.h"
+#include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
 #include "hardware/irq.h"
+#if LCD_USE_PIO
+#include "hardware/pio.h"
+#include "hardware/pio_instructions.h"
+#else
 #include "hardware/spi.h"
+#endif
 #include "hardware/sync.h"
 #include "pico/platform.h"
 #include "pico/stdlib.h"
@@ -13,9 +19,9 @@
 // core 0, core 1, and the DMA_IRQ_0 handler (which runs on core 0) is guarded
 // by a hardware spinlock with interrupts disabled while held.
 //
-// At most one blit is active on the DMA channel and one more may sit in the
-// pending queue, so a core whose previous blit has completed can enqueue its
-// next block and return immediately even while the other core is transferring.
+// Blits from both cores go through one queue and are sent in the order they
+// were queued. queue[q_head] is on the DMA channel whenever q_count > 0; the DMA
+// interrupt starts the next one, so the bus stays busy while the cores decode.
 typedef struct {
     uint16_t x, y, w, h;
     const void *buf;
@@ -28,14 +34,12 @@ static int dma_ch = -1;
 static dma_channel_config dma_cfg8;
 static dma_channel_config dma_cfg16;
 
-static volatile bool active;
-static volatile uint8_t active_owner;
-static volatile bool active_is16;
-static volatile bool has_pending;
-static blit_req_t pending;
-static volatile uint8_t core_inflight[2];
+#define QUEUE_LEN 16  // more than both cores ever have in flight
+static blit_req_t queue[QUEUE_LEN];
+static volatile unsigned q_head, q_count;
+static volatile uint8_t core_inflight[2];  // queued or active, per core
 
-static bool spi_is16;
+static bool bus_is16;
 static int32_t last_y = -1;
 static int32_t last_y1 = -1;
 
@@ -44,33 +48,143 @@ static uint32_t wait_us[2];  // per core
 static inline void cs(bool level) { gpio_put(LCD_PIN_CS, level); }
 static inline void dc(bool level) { gpio_put(LCD_PIN_DC, level); }
 
-// Wait for the SPI shifter to go idle, discard RX bytes, clear overrun, and
-// deassert CS. Caller holds lcd_lock (or runs before core 1 / DMA starts).
-static void finish_spi_locked(void) {
+// --- Serial bus: transmit-only, MSB first, the panel samples on rising SCK ---
+//
+// Two interchangeable back ends (LCD_USE_PIO in config.h). Both take 8- or
+// 16-bit words; bus_set_bits() switches the width and needs an idle bus with
+// CS high.
+#if LCD_USE_PIO
+
+// A PIO state machine shifts bits out back to back, at any whole number of
+// system clocks per bit from 2 up. Two instructions, one loop pass per bit:
+//     out pins, 1   side 0 [low - 1]
+//     nop           side 1 [high - 1]
+// It stalls at the OUT with SCK low when the FIFO runs dry.
+#define BUS_PIO pio0
+static uint bus_sm;
+static uint bus_cycles;  // system clocks per bit
+
+static void bus_init(void) {
+    const uint32_t sys = clock_get_hz(clk_sys);
+    bus_cycles = (sys + LCD_SPI_HZ - 1) / LCD_SPI_HZ;
+    if (bus_cycles < 2) bus_cycles = 2;
+    if (bus_cycles > 32) bus_cycles = 32;
+    const uint high = bus_cycles / 2, low = bus_cycles - high;
+
+    // Loaded into instruction memory once, so it can live on the stack.
+    const uint16_t code[2] = {
+        (uint16_t)(pio_encode_out(pio_pins, 1) | pio_encode_sideset(1, 0) | pio_encode_delay(low - 1)),
+        (uint16_t)(pio_encode_nop() | pio_encode_sideset(1, 1) | pio_encode_delay(high - 1)),
+    };
+    const pio_program_t prog = {.instructions = code, .length = 2, .origin = -1};
+    const uint offset = (uint)pio_add_program(BUS_PIO, &prog);
+    bus_sm = (uint)pio_claim_unused_sm(BUS_PIO, true);
+
+    pio_sm_config c = pio_get_default_sm_config();
+    sm_config_set_wrap(&c, offset, offset + 1);
+    sm_config_set_sideset(&c, 1, false, false);
+    sm_config_set_sideset_pins(&c, LCD_PIN_SCK);
+    sm_config_set_out_pins(&c, LCD_PIN_MOSI, 1);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
+    sm_config_set_out_shift(&c, false, true, 8);  // MSB first, autopull
+
+    const uint pins[] = {LCD_PIN_SCK, LCD_PIN_MOSI};
+    for (unsigned i = 0; i < 2; i++) {
+        pio_sm_set_pins_with_mask(BUS_PIO, bus_sm, 0, 1u << pins[i]);
+        pio_sm_set_consecutive_pindirs(BUS_PIO, bus_sm, pins[i], 1, true);
+        pio_gpio_init(BUS_PIO, pins[i]);
+        // High and low times are down to 5 ns: use the strongest, fastest edges.
+        gpio_set_drive_strength(pins[i], GPIO_DRIVE_STRENGTH_12MA);
+        gpio_set_slew_rate(pins[i], GPIO_SLEW_RATE_FAST);
+    }
+    pio_sm_init(BUS_PIO, bus_sm, offset, &c);
+    pio_sm_set_enabled(BUS_PIO, bus_sm, true);
+}
+
+static inline volatile void *bus_tx_reg(void) { return &BUS_PIO->txf[bus_sm]; }
+static inline uint bus_tx_dreq(void) { return pio_get_dreq(BUS_PIO, bus_sm, true); }
+uint32_t lcd_bus_hz(void) { return clock_get_hz(clk_sys) / bus_cycles; }
+
+// Wait until the last bit has been clocked out: first for the FIFO to drain
+// into the shift register, then for the state machine to stall on it.
+static void bus_wait_idle(void) {
+    const uint32_t stall = 1u << (PIO_FDEBUG_TXSTALL_LSB + bus_sm);
+    while (!pio_sm_is_tx_fifo_empty(BUS_PIO, bus_sm)) tight_loop_contents();
+    BUS_PIO->fdebug = stall;
+    while (!(BUS_PIO->fdebug & stall)) tight_loop_contents();
+}
+
+static void bus_set_bits(bool is16) {
+    if (bus_is16 == is16) return;
+    // The restart marks the shift register empty; without it, raising the
+    // autopull threshold would clock out leftover bits of the last word.
+    pio_sm_set_enabled(BUS_PIO, bus_sm, false);
+    hw_write_masked(&BUS_PIO->sm[bus_sm].shiftctrl,
+                    (is16 ? 16u : 8u) << PIO_SM0_SHIFTCTRL_PULL_THRESH_LSB,
+                    PIO_SM0_SHIFTCTRL_PULL_THRESH_BITS);
+    pio_sm_restart(BUS_PIO, bus_sm);
+    pio_sm_set_enabled(BUS_PIO, bus_sm, true);
+    bus_is16 = is16;
+}
+
+// 8-bit words. Returns when the last bit is out.
+static void bus_write(const uint8_t *data, size_t len) {
+    // Narrow writes are replicated over the 32-bit register, so the byte also
+    // lands in the top bits, which are shifted out first.
+    io_rw_8 *tx = (io_rw_8 *)&BUS_PIO->txf[bus_sm];
+    while (len--) {
+        while (pio_sm_is_tx_fifo_full(BUS_PIO, bus_sm)) tight_loop_contents();
+        *tx = *data++;
+    }
+    bus_wait_idle();
+}
+
+#else  // hardware SPI (PL022)
+
+// SPI mode 3. The panel accepts modes 0 and 3 alike, but with CPHA = 0 the
+// PL022 pulses its frame signal between words, which costs 1.5 clocks per word
+// (measured); with CPHA = 1 words follow each other without a gap.
+#define BUS_CPOL SPI_CPOL_1
+#define BUS_CPHA SPI_CPHA_1
+
+static void bus_init(void) {
+    spi_init(LCD_SPI, LCD_SPI_HZ);
+    spi_set_format(LCD_SPI, 8, BUS_CPOL, BUS_CPHA, SPI_MSB_FIRST);
+    gpio_set_function(LCD_PIN_SCK, GPIO_FUNC_SPI);
+    gpio_set_function(LCD_PIN_MOSI, GPIO_FUNC_SPI);
+}
+
+static inline volatile void *bus_tx_reg(void) { return &spi_get_hw(LCD_SPI)->dr; }
+static inline uint bus_tx_dreq(void) { return spi_get_dreq(LCD_SPI, true); }
+uint32_t lcd_bus_hz(void) { return spi_get_baudrate(LCD_SPI); }
+
+static void bus_wait_idle(void) {
     while (spi_is_busy(LCD_SPI)) tight_loop_contents();
     // We only transmit; throw away what the RX FIFO collected and clear overrun.
     while (spi_is_readable(LCD_SPI)) (void)spi_get_hw(LCD_SPI)->dr;
     spi_get_hw(LCD_SPI)->icr = SPI_SSPICR_RORIC_BITS;
-    cs(1);
 }
 
-// Caller must guarantee the SPI peripheral is idle before changing DSS.
-static inline void spi_set_bits_locked(bool is16) {
-    if (spi_is16 == is16) return;
-    spi_set_format(LCD_SPI, is16 ? 16 : 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
-    spi_is16 = is16;
+static void bus_set_bits(bool is16) {
+    if (bus_is16 == is16) return;
+    spi_set_format(LCD_SPI, is16 ? 16 : 8, BUS_CPOL, BUS_CPHA, SPI_MSB_FIRST);
+    bus_is16 = is16;
 }
 
-// Caller holds lcd_lock (or runs before core 1 / DMA starts), and SPI is idle.
+// 8-bit words. Returns when the last bit is out.
+static void bus_write(const uint8_t *data, size_t len) { spi_write_blocking(LCD_SPI, data, len); }
+
+#endif
+
+// Caller holds lcd_lock (or runs before core 1 / DMA starts), and the bus is idle.
 static __attribute__((noinline)) void cmd_locked(uint8_t c, const uint8_t *data, size_t len) {
-    while (spi_is_busy(LCD_SPI)) tight_loop_contents();
-    spi_set_bits_locked(false);
+    bus_set_bits(false);
     cs(0);
     dc(0);
-    spi_write_blocking(LCD_SPI, &c, 1);
+    bus_write(&c, 1);
     if (len) {
         dc(1);
-        spi_write_blocking(LCD_SPI, data, len);
+        bus_write(data, len);
     }
     cs(1);
 }
@@ -140,7 +254,7 @@ static void panel_init_sequence(void) {
     last_y1 = -1;
 }
 
-// Start a blit immediately. Caller holds lcd_lock and guarantees SPI is idle
+// Start a blit immediately. Caller holds lcd_lock and guarantees the bus is idle
 // with CS high.
 static void start_blit_locked(const blit_req_t *req) {
     const uint16_t x1 = (uint16_t)(req->x + req->w - 1);
@@ -151,10 +265,6 @@ static void start_blit_locked(const blit_req_t *req) {
         (uint8_t)(x1 >> 8),
         (uint8_t)(x1 & 0xFF),
     };
-
-    active = true;
-    active_owner = req->owner;
-    active_is16 = req->is16;
 
     cmd_locked(0x2A, caset, 4);
     if ((int32_t)req->y != last_y || (int32_t)y1 != last_y1) {
@@ -169,41 +279,34 @@ static void start_blit_locked(const blit_req_t *req) {
         last_y1 = (int32_t)y1;
     }
 
-    const uint8_t ramwr = 0x2C;
-    cs(0);
-    dc(0);
-    // spi_write_blocking drains RX and waits until SPI is idle before returning.
-    spi_write_blocking(LCD_SPI, &ramwr, 1);
+    // CS goes high between the command and the pixels, so the panel ignores
+    // whatever SCK does while the word width changes.
+    cmd_locked(0x2C, NULL, 0);
+    bus_set_bits(req->is16);
     dc(1);
-    spi_set_bits_locked(active_is16);
+    cs(0);
 
-    const uint32_t count = active_is16
+    const uint32_t count = req->is16
                                ? (uint32_t)req->w * req->h
                                : (uint32_t)req->w * req->h * 2;
     dma_channel_configure((uint)dma_ch,
-                          active_is16 ? &dma_cfg16 : &dma_cfg8,
-                          &spi_get_hw(LCD_SPI)->dr,
+                          req->is16 ? &dma_cfg16 : &dma_cfg8,
+                          bus_tx_reg(),
                           req->buf,
                           dma_encode_transfer_count(count),
                           true);
-    // CS stays low until the DMA completion IRQ drains the SPI FIFO.
+    // CS stays low until the DMA completion IRQ has seen the last bit out.
 }
 
 static void lcd_dma_irq_handler(void) {
     dma_hw->ints0 = 1u << (uint)dma_ch;
     uint32_t saved = spin_lock_blocking(lcd_lock);
-    if (active) {
-        finish_spi_locked();
-        if (core_inflight[active_owner] > 0) {
-            core_inflight[active_owner]--;
-        }
-        if (has_pending) {
-            blit_req_t req = pending;
-            has_pending = false;
-            start_blit_locked(&req);
-        } else {
-            active = false;
-        }
+    if (q_count) {
+        bus_wait_idle();
+        cs(1);
+        core_inflight[queue[q_head].owner]--;
+        q_head = (q_head + 1) % QUEUE_LEN;
+        if (--q_count) start_blit_locked(&queue[q_head]);
     }
     spin_unlock(lcd_lock, saved);
 }
@@ -212,12 +315,6 @@ void lcd_init(void) {
     int lock_num = spin_lock_claim_unused(true);
     lcd_lock = spin_lock_init((uint)lock_num);
 
-    spi_init(LCD_SPI, LCD_SPI_HZ);
-    spi_set_format(LCD_SPI, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
-    spi_is16 = false;
-    gpio_set_function(LCD_PIN_SCK, GPIO_FUNC_SPI);
-    gpio_set_function(LCD_PIN_MOSI, GPIO_FUNC_SPI);
-
     const uint out_pins[] = {LCD_PIN_CS, LCD_PIN_DC, LCD_PIN_RST, LCD_PIN_BL};
     for (unsigned i = 0; i < sizeof out_pins / sizeof out_pins[0]; i++) {
         gpio_init(out_pins[i]);
@@ -225,9 +322,10 @@ void lcd_init(void) {
         gpio_put(out_pins[i], 1);
     }
     gpio_put(LCD_PIN_BL, 0);
+    bus_init();  // after CS is high, so the panel ignores the pins settling
 
     dma_ch = dma_claim_unused_channel(true);
-    const uint dreq = spi_get_dreq(LCD_SPI, true);
+    const uint dreq = bus_tx_dreq();
 
     dma_cfg8 = dma_channel_get_default_config((uint)dma_ch);
     channel_config_set_transfer_data_size(&dma_cfg8, DMA_SIZE_8);
@@ -241,7 +339,7 @@ void lcd_init(void) {
     channel_config_set_read_increment(&dma_cfg16, true);
     channel_config_set_write_increment(&dma_cfg16, false);
 
-    dma_channel_configure((uint)dma_ch, &dma_cfg8, &spi_get_hw(LCD_SPI)->dr, NULL, 0, false);
+    dma_channel_configure((uint)dma_ch, &dma_cfg8, bus_tx_reg(), NULL, 0, false);
 
     dma_channel_acknowledge_irq0((uint)dma_ch);
     dma_channel_set_irq0_enabled((uint)dma_ch, true);
@@ -260,25 +358,16 @@ void lcd_init(void) {
     gpio_put(LCD_PIN_BL, 1);
 }
 
-bool lcd_busy(void) {
-    return active || has_pending;
+void lcd_blit_wait(unsigned max_inflight) {
+    const uint core = get_core_num();
+    if (core_inflight[core] <= max_inflight) return;
+    const uint32_t t0 = time_us_32();
+    while (core_inflight[core] > max_inflight) tight_loop_contents();
+    __dmb();
+    wait_us[core] += time_us_32() - t0;
 }
 
-void lcd_blit_finish(void) {
-    const uint8_t core = (uint8_t)get_core_num();
-    if (core_inflight[core] == 0) return;  // racy peek is fine: only waits on own blit
-    uint32_t t0 = time_us_32();
-    for (;;) {
-        while (core_inflight[core] != 0) tight_loop_contents();
-        uint32_t saved = spin_lock_blocking(lcd_lock);
-        if (core_inflight[core] == 0) {
-            wait_us[core] += time_us_32() - t0;
-            spin_unlock(lcd_lock, saved);
-            return;
-        }
-        spin_unlock(lcd_lock, saved);
-    }
-}
+void lcd_blit_finish(void) { lcd_blit_wait(0); }
 
 uint32_t lcd_take_wait_us(void) {
     uint32_t *w = &wait_us[get_core_num()];
@@ -302,23 +391,17 @@ static void enqueue_blit(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         .is16 = is16,
     };
 
-    uint32_t t0 = time_us_32();
     for (;;) {
-        while (core_inflight[core] != 0 || has_pending) tight_loop_contents();
-        uint32_t saved = spin_lock_blocking(lcd_lock);
-        if (core_inflight[core] == 0 && !has_pending) {
-            wait_us[core] += time_us_32() - t0;
-            core_inflight[core] = 1;
-            if (!active) {
-                start_blit_locked(&req);
-            } else {
-                pending = req;
-                has_pending = true;
-            }
-            spin_unlock(lcd_lock, saved);
-            return;
+        const uint32_t saved = spin_lock_blocking(lcd_lock);
+        const bool room = q_count < QUEUE_LEN;
+        if (room) {
+            blit_req_t *slot = &queue[(q_head + q_count) % QUEUE_LEN];
+            *slot = req;
+            core_inflight[core]++;
+            if (q_count++ == 0) start_blit_locked(slot);
         }
         spin_unlock(lcd_lock, saved);
+        if (room) return;
     }
 }
 

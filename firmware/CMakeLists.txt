@@ -12,37 +12,23 @@ set(CMAKE_C_STANDARD 11)
 
 pico_sdk_init()
 
-# --- JPEG decoder: bitbank2/JPEGDEC (Apache-2.0), pinned to a commit ---------
-# Offline? Pass -DFETCHCONTENT_SOURCE_DIR_JPEGDEC=<path to a JPEGDEC checkout>.
-include(FetchContent)
-set(JPEGDEC_COMMIT ff585f2fd2bdc2c5776a368aaae818071e1b60a5)
-FetchContent_Declare(jpegdec
-    URL https://github.com/bitbank2/JPEGDEC/archive/${JPEGDEC_COMMIT}.zip
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    SOURCE_SUBDIR no-cmake  # its CMakeLists.txt is for ESP-IDF; we only want the sources
-)
-FetchContent_MakeAvailable(jpegdec)
-
 # --- firmware ---------------------------------------------------------------
 add_executable(pico_stream
     src/main.c
     src/lcd.c
     src/proto.c
     src/jpeg_frame.c
-    src/jpegdec_lib.c
+    src/jpeg420.c
+    src/jpeg420_m0.S
     src/usb_descriptors.c
 )
 
 target_include_directories(pico_stream PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/src
-    ${jpegdec_SOURCE_DIR}/src
 )
 target_compile_options(pico_stream PRIVATE -Wall -Wextra -Wno-unused-parameter)
-
-# JPEGDEC: take its plain-C branch (no Arduino.h) and keep its warnings quiet.
-set_source_files_properties(src/jpeg_frame.c src/jpegdec_lib.c PROPERTIES
-    COMPILE_DEFINITIONS __MCUXPRESSO)
-set_source_files_properties(src/jpegdec_lib.c PROPERTIES COMPILE_OPTIONS "-w")
+# Damaged JPEGs can overflow the decoder's arithmetic; wrap like the assembly does.
+set_source_files_properties(src/jpeg420.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 
 # Fastest officially supported system clock (SDK feature, RP2040: 200 MHz and
 # the SDK raises the core voltage to 1.15 V itself; RP2350: 150 MHz, the default).
@@ -53,7 +39,7 @@ if (PICO_STREAM_FAST_CLOCK)
 endif ()
 
 # Copy the whole program from flash to RAM at boot and run it from there.
-# Code from flash goes through a 16 KB cache; the JPEG decoder alone is ~50 KB.
+# Code from flash goes through a 16 KB cache (the JPEG inner loops are always in RAM).
 option(PICO_STREAM_RUN_FROM_RAM "Run the program from RAM (copy_to_ram)" OFF)
 if (PICO_STREAM_RUN_FROM_RAM)
     pico_set_binary_type(pico_stream copy_to_ram)
@@ -66,6 +52,7 @@ target_link_libraries(pico_stream
     pico_unique_id
     pico_bootrom
     hardware_clocks
+    hardware_pio
     hardware_spi
     hardware_dma
     tinyusb_device

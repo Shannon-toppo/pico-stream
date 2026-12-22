@@ -19,16 +19,18 @@
 #define CFG_TUD_MIDI 0
 #define CFG_TUD_VENDOR 0
 
-// Large RX FIFO so USB keeps receiving while the main loop is busy.
-#define CFG_TUD_CDC_RX_BUFSIZE 4096
 #define CFG_TUD_CDC_TX_BUFSIZE 512
 
-// Size of one OUT transfer. The CDC driver re-arms the endpoint only from
-// tud_task(), so with 64 bytes (one USB packet) the link carries just one
-// packet per tud_task() call -- about 80 KB/s while core 0 is decoding and
-// calls it once per drawn block. With 1 KB the RP2040 driver receives up to
-// 16 packets in its interrupt handler before tud_task() has to step in.
+// Size of one OUT transfer. The RP2040 driver receives the packets of a transfer
+// in its interrupt handler, but the CDC driver starts the next transfer only from
+// tud_task(), which core 0 calls once per drawn block while it decodes. The link
+// stands still in between, so transfers should be long: with 64 bytes (one USB
+// packet) it carries about 80 KB/s, with 1 KB up to 0.85 MB/s, with 8 KB 0.95 MB/s.
 // A transfer ends when it is full or the host sends a short packet; the PC
 // keeps every write from being an exact multiple of 64 bytes so the tail of
 // a write never waits in this buffer (see SerialSink.write in stream.py).
-#define CFG_TUD_CDC_EP_BUFSIZE 1024
+#define CFG_TUD_CDC_EP_BUFSIZE 8192
+
+// RX FIFO. A new transfer starts only when a whole one fits, so with twice the
+// size USB keeps receiving while the last transfer is being read out.
+#define CFG_TUD_CDC_RX_BUFSIZE 16384
