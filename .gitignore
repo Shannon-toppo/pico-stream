@@ -1,4 +1,5 @@
 firmware/build*/
+dist/
 firmware/test/*.exe
 __pycache__/
 *.bin

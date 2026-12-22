@@ -117,7 +117,7 @@ def use_full_chroma(args, info: dict, deep_color: bool) -> bool:
 
 
 def parse_info(line: str) -> dict:
-    """'PSTREAM 3 240x240 rp2040 sys=200MHz spi=66666666 ...' -> dict."""
+    """'PSTREAM 3 240x240 rp2040 fw=1.0.0 sys=200MHz spi=66666666 ...' -> dict."""
     parts = line.split()
     info = {"line": line, "version": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0}
     for p in parts[2:]:

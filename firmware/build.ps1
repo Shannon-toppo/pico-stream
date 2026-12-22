@@ -3,11 +3,13 @@
 #                             .\build.ps1 -FastClock        (RP2040 at its certified 200 MHz)
 #                             .\build.ps1 -FastClock -Ram   (... and run from RAM)
 #        add -DeviceTest to build the hardware tests instead (test/device_test.c)
+#        ..\release.ps1 uses -BuildDir to keep its builds apart from these
 param(
     [string]$Board = "pico",
     [switch]$FastClock,
     [switch]$Ram,
     [switch]$DeviceTest,
+    [string]$BuildDir = $(if ($Board -eq "pico") { "build" } else { "build-$Board" }),
     [string]$SdkPath = $(if ($env:PICO_SDK_PATH) { $env:PICO_SDK_PATH } else { "C:/tools/pico-sdk" }),
     [string]$ToolchainBin = "C:/tools/arm-gnu-toolchain-14.3.rel1/bin",
     [string]$PicotoolDir = "$env:USERPROFILE/.pico-sdk/picotool/2.2.0-a4/picotool"
@@ -15,7 +17,6 @@ param(
 $ErrorActionPreference = "Stop"
 $env:PATH = "$ToolchainBin;$env:PATH"
 $target = if ($DeviceTest) { "device_test" } else { "pico_stream" }
-$buildDir = if ($Board -eq "pico") { "build" } else { "build-$Board" }
 
 $cfg = @("-B", $buildDir, "-G", "Ninja", "-DPICO_SDK_PATH=$SdkPath", "-DPICO_BOARD=$Board",
          "-DPICO_STREAM_FAST_CLOCK=$(if ($FastClock) { 'ON' } else { 'OFF' })",
