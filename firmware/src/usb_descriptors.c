@@ -4,10 +4,14 @@
 #include "pico/unique_id.h"
 #include "tusb.h"
 
-// Raspberry Pi VID with the PID the Pico SDK uses for its own CDC stdio.
+// Raspberry Pi VID with the PIDs the Pico SDK uses for its own CDC stdio.
 // The serial number starts with "PSTREAM-" so the PC can tell us apart.
 #define USB_VID 0x2E8A
+#if PICO_RP2040
 #define USB_PID 0x000A
+#else
+#define USB_PID 0x0009
+#endif
 
 static const tusb_desc_device_t desc_device = {
     .bLength = sizeof(tusb_desc_device_t),
