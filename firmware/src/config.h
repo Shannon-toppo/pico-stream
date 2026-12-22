@@ -19,14 +19,25 @@
 #define LCD_PIN_RST 20
 #define LCD_PIN_BL 21
 
-// SPI clock (upper limit; the hardware picks the nearest rate at or below it,
-// from the system clock divided by an even number):
-//   RP2040 125 MHz -> 62.5 MHz,  RP2040 200 MHz -> 50 MHz,
-//   RP2350 150 MHz -> 37.5 MHz (set 75000000 for 75 MHz if your panel copes).
+// How the SPI signal is made:
+//   1 = PIO state machine: system clock / 2, / 3, / 4, ...
+//   0 = hardware SPI (PL022): system clock / 2, / 4, / 6, ...
+#ifndef LCD_USE_PIO
+#define LCD_USE_PIO 1
+#endif
+
+// SPI clock (upper limit; the nearest rate at or below it is used):
+//                      PIO          hardware SPI
+//   RP2040 125 MHz ->  62.5 MHz     62.5 MHz
+//   RP2040 200 MHz ->  66.7 MHz     50 MHz
+//   RP2350 150 MHz ->  50 MHz       37.5 MHz
+// The GC9A01 datasheet allows writes up to 100 MHz (10 ns clock cycle), but the
+// module this was tested on rejects every write at 100 MHz and corrupts long
+// transfers at 80 MHz; 66.7 MHz is error-free (docs/performance-history.md).
 // The PC prints the actual rate ("spi=") when it connects.
-// If the picture is garbled, try 40 MHz with short wires first.
+// If the picture is garbled, try 50 MHz, then 40 MHz, with short wires.
 #ifndef LCD_SPI_HZ
-#define LCD_SPI_HZ 62500000
+#define LCD_SPI_HZ 66700000
 #endif
 
 // The system clock is chosen at build time, not here:

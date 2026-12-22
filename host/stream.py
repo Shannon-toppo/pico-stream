@@ -42,7 +42,7 @@ def corner_boxes(mcu: int = 16) -> list[str]:
     round panel's inscribed circle.
 
     The boxes follow the 16x16 MCU grid (aligned with both split halves), so
-    no visible MCU changes. A flat MCU costs JPEGDEC almost nothing to decode
+    no visible MCU changes. A flat MCU costs the Pico almost nothing to decode
     and shrinks the JPEG; its colour does not matter because it is never seen.
     """
     def visible(x: int, y: int) -> bool:  # same test as jpeg_frame.c
@@ -212,7 +212,7 @@ def ffmpeg_command(args) -> list[str]:
         cmd += ["-i", args.input]
     cmd += ["-an"]
     if args.codec == "jpeg":
-        # Baseline 4:2:0 JPEG, full range: what JPEGDEC decodes fastest.
+        # Baseline 4:2:0 JPEG, full range: the only kind the Pico's decoder takes.
         # Fix the pixel format first so the blanking below cannot change how
         # ffmpeg scales/converts the picture (it would alter visible pixels).
         vf = f"{fit},fps={args.fps},format=yuv420p"
