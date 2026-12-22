@@ -5,7 +5,8 @@ Two codecs:
   jpeg (default)  baseline JPEG decoded on the Pico. By default each frame is
                   sent as two JPEGs (top 240x128, bottom 240x112) so both Pico
                   cores decode at once (--split 1: one JPEG/frame). Every frame
-                  is compressed just enough for USB to keep up with --fps
+                  is compressed just enough for USB to keep up with --fps, and
+                  colours are as fine as the Pico has time for
   raw             uncompressed RGB565 (115 KB/frame), limited by USB bandwidth
 
 Late frames are skipped so playback keeps real-time speed.
@@ -116,7 +117,7 @@ def use_full_chroma(args, info: dict, deep_color: bool) -> bool:
 
 
 def parse_info(line: str) -> dict:
-    """'PSTREAM 2 240x240 rp2040 sys=125MHz max=49152 ...' -> dict."""
+    """'PSTREAM 3 240x240 rp2040 sys=200MHz spi=66666666 ...' -> dict."""
     parts = line.split()
     info = {"line": line, "version": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0}
     for p in parts[2:]:
@@ -164,7 +165,7 @@ class SerialSink:
         self.name = ser.port
 
     def write(self, data: bytes) -> None:
-        # The Pico receives in 1 KB USB transfers that end early only on a
+        # The Pico receives in 8 KB USB transfers that end early only on a
         # short packet. A write that is an exact multiple of 64 bytes ends
         # without one, and its tail would wait on the Pico until the next
         # write; a zero byte (skipped by the Pico) makes the last packet short.
