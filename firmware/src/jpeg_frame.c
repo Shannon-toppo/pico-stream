@@ -44,9 +44,9 @@ static void visible(int y, int h, int *lo, int *hi) {
     }
 }
 
-static void block_span(void *ctx, int y, int *lo, int *hi) {
+static void block_span(void *ctx, int y, int h, int *lo, int *hi) {
     const target_t *t = ctx;
-    visible(t->y + y, 16, lo, hi);
+    visible(t->y + y, h, lo, hi);
     *lo -= t->x;
     *hi -= t->x;
     if (*lo < 0) *lo = 0;
@@ -55,11 +55,11 @@ static void block_span(void *ctx, int y, int *lo, int *hi) {
 // Send a run of decoded blocks, trimmed to the columns that are visible on the
 // (round) panel. The decoder uses its buffers in turn, so it can go on while the
 // last few are being sent.
-static void draw_block(void *ctx, int x, int y, int pitch, void *px) {
+static void draw_block(void *ctx, int x, int y, int pitch, int rows, void *px) {
     const target_t *t = ctx;
     x += t->x;
     y += t->y;
-    const int h = y + 16 > LCD_H ? LCD_H - y : 16;
+    const int h = y + rows > LCD_H ? LCD_H - y : rows;
     int lo, hi;
     visible(y, h, &lo, &hi);
     if (lo < x) lo = x;

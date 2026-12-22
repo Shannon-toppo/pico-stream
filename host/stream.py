@@ -42,6 +42,7 @@ MAGIC_INFO = b"PSI?"
 PICO_VID = 0x2E8A
 DEFAULT_MAX_PAYLOAD = 24576  # used only without a device (--null / --save)
 PIXELS_SENT = 48384  # per frame, those inside the round panel
+FULL_CHROMA_CYCLES = 6_000_000  # of each Pico core per 4:4:4 frame: 5.0 million measured at worst, plus 20 %
 SPLIT_Y = 128  # top JPEG covers rows 0..127; a multiple of 16 (one 4:2:0 MCU row)
 USB_BYTES_PER_S = 860_000  # planned for JPEG frames: 90 % of what USB really carries
 
@@ -50,8 +51,8 @@ def corner_boxes(mcu: int = 16) -> list[tuple[int, int, int, int]]:
     """The areas (left, top, right, bottom) made of MCUs lying wholly outside
     the round panel's inscribed circle.
 
-    They follow the 16x16 MCU grid (aligned with both split halves), so
-    blanking them changes no visible MCU. A flat MCU costs the Pico almost
+    They follow the MCU grid (aligned with both split halves; 16x16 pixels for
+    4:2:0, 8x8 for 4:4:4), so blanking them changes no visible MCU. A flat MCU costs the Pico almost
     nothing to decode and shrinks the JPEG; its colour is never seen.
     """
     def visible(x: int, y: int) -> bool:  # same test as jpeg_frame.c
@@ -97,6 +98,23 @@ def use_deep_color(args, info: dict) -> bool:
     return args.color == "18"
 
 
+def full_chroma_max_fps(info: dict) -> float:
+    """Up to which frame rate the Pico can decode 4:4:4 (33 fps at 200 MHz)."""
+    mhz = info.get("sys", "200MHz").removesuffix("MHz")
+    return int(mhz) * 1e6 / FULL_CHROMA_CYCLES if mhz.isdigit() else 0
+
+
+def use_full_chroma(args, info: dict, deep_color: bool) -> bool:
+    """Whether to send 4:4:4 instead of 4:2:0 JPEGs: a colour for every pixel
+    instead of every 2x2, but more to decode for the Pico."""
+    supported = args.codec == "jpeg" and deep_color and info.get("chroma") == "444"
+    if args.chroma == "444" and not supported:
+        sys.exit("--chroma 444 needs --codec jpeg, 18-bit colour and a Pico with the current pico_stream.uf2.")
+    if args.chroma == "auto":
+        return supported and not args.benchmark and args.split == 2 and args.fps <= full_chroma_max_fps(info)
+    return args.chroma == "444"
+
+
 def parse_info(line: str) -> dict:
     """'PSTREAM 2 240x240 rp2040 sys=125MHz max=49152 ...' -> dict."""
     parts = line.split()
@@ -115,7 +133,7 @@ def parse_info(line: str) -> dict:
 
 class NullSink:
     name = "null (discarded)"
-    info = {"version": 3, "max": str(DEFAULT_MAX_PAYLOAD), "jpeg": "1", "dec": "2", "depth": "18"}
+    info = {"version": 3, "max": str(DEFAULT_MAX_PAYLOAD), "jpeg": "1", "dec": "2", "depth": "18", "chroma": "444"}
 
     def write(self, data: bytes) -> None:
         pass
@@ -298,13 +316,15 @@ class JpegEncoder:
     next coarser one that fits.
     """
 
-    def __init__(self, split: int, mask: bool, quality: float, max_payload: int, max_frame: float):
+    def __init__(self, split: int, mask: bool, quality: float, max_payload: int, max_frame: float,
+                 full_chroma: bool = False):
         try:
             from PIL import Image
         except ImportError:
             sys.exit("Pillow is missing: pip install -r requirements.txt")
         self.image = Image
-        self.boxes = corner_boxes() if mask else []
+        self.subsampling = "4:4:4" if full_chroma else "4:2:0"
+        self.boxes = corner_boxes(8 if full_chroma else 16) if mask else []
         self.parts = [(0, 0, W, SPLIT_Y), (0, SPLIT_Y, W, H)] if split == 2 else [(0, 0, W, H)]
         self.max_payload = max_payload
         self.max_frame = max_frame
@@ -324,8 +344,7 @@ class JpegEncoder:
             jpegs = []
             for image in images:
                 f = io.BytesIO()
-                # Baseline 4:2:0: the only kind the Pico's decoder takes.
-                image.save(f, "JPEG", qtables=[self.tables[i]], subsampling="4:2:0", optimize=True)
+                image.save(f, "JPEG", qtables=[self.tables[i]], subsampling=self.subsampling, optimize=True)
                 jpegs.append(f.getvalue())
             return jpegs
 
@@ -473,6 +492,10 @@ def main() -> None:
     ap.add_argument("--color", choices=["auto", "16", "18"], default="auto",
                     help="bits per pixel on the LCD: 18 has finer gradients but reaches only about 55 fps "
                          "(default: 18 up to about --fps 50, otherwise and with --benchmark 16)")
+    ap.add_argument("--chroma", choices=["auto", "420", "444"], default="auto",
+                    help="colour resolution of the JPEGs: 444 has a colour for every pixel, 420 for every 2x2; 444 "
+                         "needs 18-bit colour (default: 444 up to --fps 33 on a Pico at 200 MHz, otherwise and with "
+                         "--split 1 or --benchmark 420)")
     ap.add_argument("--split", type=int, choices=[1, 2], default=2,
                     help="JPEGs per frame: 2 = top/bottom halves decoded by both Pico cores (default)")
     ap.add_argument("--no-mask", action="store_true",
@@ -511,6 +534,7 @@ def main() -> None:
     strip_rows = max(1, min(H, max_payload // (W * 2)))
 
     deep_color = use_deep_color(args, info)
+    full_chroma = use_full_chroma(args, info, deep_color)
 
     pace = not args.benchmark
     drop = pace and not args.no_drop
@@ -520,14 +544,16 @@ def main() -> None:
     if args.codec == "jpeg":
         quality = args.quality if args.quality != "auto" else BEST_QUALITY if pace else 5
         full_budget = frame_budget(args.fps, args.split) if pace else float("inf")
-        encoder = JpegEncoder(args.split, not args.no_mask, quality, max_payload, full_budget)
+        encoder = JpegEncoder(args.split, not args.no_mask, quality, max_payload, full_budget, full_chroma)
 
     proc = subprocess.Popen(ffmpeg_command(args), stdout=subprocess.PIPE, bufsize=0)
     if encoder:
         frames = prefetch(encoder.encode(rgb) for rgb in raw_frames(proc.stdout, RGB_FRAME_BYTES))
     else:
         frames = raw_frames(proc.stdout, RAW_FRAME_BYTES)
-    mode = f"jpeg x{args.split}, {18 if deep_color else 16}-bit colour," if args.codec == "jpeg" else "raw"
+    mode = "raw"
+    if encoder:
+        mode = f"jpeg x{args.split} ({encoder.subsampling}), {18 if deep_color else 16}-bit colour,"
     print(f"streaming {mode} to {sink.name}  (Ctrl+C to stop)")
 
     sent = dropped = too_big = 0

@@ -25,8 +25,8 @@ PATCHES = [(200, 30, 30), (30, 180, 40), (30, 50, 200), (220, 180, 150), (240, 2
 SIZE = 48  # of a patch on the panel; 3 x 3 of them in the middle
 
 
-def encoder(quality=stream.BEST_QUALITY, max_frame=1e9, max_payload=24576, split=2, mask=True):
-    return stream.JpegEncoder(split, mask, quality, max_payload, max_frame)
+def encoder(quality=stream.BEST_QUALITY, max_frame=1e9, max_payload=24576, split=2, mask=True, full_chroma=False):
+    return stream.JpegEncoder(split, mask, quality, max_payload, max_frame, full_chroma)
 
 
 def noise(sigma: float, seed: int = 1) -> bytes:
@@ -65,7 +65,7 @@ class Colours(unittest.TestCase):
             limit = 255 / 31  # one step
         else:
             self.assertEqual(len(frame), stream.RGB_FRAME_BYTES)
-            shown, limit = decode(encoder().encode(frame)[0]), 2
+            shown, limit = decode(encoder(full_chroma=size == 480).encode(frame)[0]), 2
         for i, colour in enumerate(PATCHES):
             x, y = 48 + i % 3 * SIZE + SIZE // 2, 48 + i // 3 * SIZE + SIZE // 2
             if codec == "raw":  # dithered, so take the mean of an area
@@ -138,13 +138,63 @@ class Sizes(unittest.TestCase):
     def test_mask_changes_only_the_corners(self):
         # Compare the brightness: Pillow smooths the colours across blocks, unlike the Pico.
         frame = noise(25)
-        masked, plain = (decode(encoder(mask=m, max_payload=10**6).encode(frame)[0], "L") for m in (True, False))
-        boxes = stream.corner_boxes()
-        self.assertEqual(sum((r - l) * (b - t) for l, t, r, b in boxes), 24 * 256)
-        for box in boxes:
-            self.assertEqual(masked.crop(box).getextrema(), (0, 0))
-            masked.paste(plain.crop(box), box)
-        self.assertEqual(masked.tobytes(), plain.tobytes())
+        for full_chroma, mcu, count in ((False, 16, 24), (True, 8, 144)):
+            masked, plain = (decode(encoder(mask=m, max_payload=10**6, full_chroma=full_chroma).encode(frame)[0], "L")
+                             for m in (True, False))
+            boxes = stream.corner_boxes(mcu)
+            self.assertEqual(sum((r - l) * (b - t) for l, t, r, b in boxes), count * mcu * mcu)
+            for box in boxes:
+                self.assertEqual(masked.crop(box).getextrema(), (0, 0))
+                masked.paste(plain.crop(box), box)
+            self.assertEqual(masked.tobytes(), plain.tobytes())
+
+    def test_full_chroma(self):
+        """4:4:4 keeps the colour of single pixels, 4:2:0 cannot."""
+        red_and_blue = bytes([200, 30, 30, 30, 50, 200] * (W * H // 2))
+        for full_chroma, ok in ((True, True), (False, False)):
+            jpegs, _ = encoder(full_chroma=full_chroma).encode(red_and_blue)
+            for jpeg in jpegs:  # sampling factors in the frame header
+                self.assertEqual(jpeg[jpeg.index(b"\xff\xc0") + 11], 0x11 if full_chroma else 0x22)
+            shown = decode(jpegs)
+            off = max(abs(a - b) for x, want in ((120, (200, 30, 30)), (121, (30, 50, 200)))
+                      for a, b in zip(shown.getpixel((x, 60)), want))
+            self.assertEqual(off <= 4, ok, f"4:4:4 {full_chroma}: off by {off}")
+
+
+class Modes(unittest.TestCase):
+    """What is chosen without being asked for, depending on the Pico and the frame rate."""
+
+    INFO = {"depth": "18", "chroma": "444", "spi": "66666666", "sys": "200MHz"}
+
+    def modes(self, info=None, **changes) -> tuple[bool, bool]:
+        args = Namespace(**{"codec": "jpeg", "color": "auto", "chroma": "auto", "benchmark": False, "split": 2,
+                            "fps": 30, **changes})
+        info = self.INFO if info is None else info
+        deep_color = stream.use_deep_color(args, info)
+        return deep_color, stream.use_full_chroma(args, info, deep_color)
+
+    def test_auto(self):
+        self.assertEqual(self.modes(), (True, True))
+        self.assertEqual(self.modes(fps=50), (True, False))
+        self.assertEqual(self.modes(fps=60), (False, False))
+        self.assertEqual(self.modes(benchmark=True), (False, False))
+        self.assertEqual(self.modes(split=1), (True, False))
+        self.assertEqual(self.modes(color="16"), (False, False))
+        self.assertEqual(self.modes(codec="raw"), (False, False))
+
+    def test_slower_or_older_pico(self):
+        slow = {**self.INFO, "sys": "125MHz"}
+        self.assertEqual(self.modes(slow), (True, False))
+        self.assertEqual(self.modes(slow, fps=20), (True, True))
+        self.assertEqual(self.modes({"depth": "18", "sys": "200MHz"}), (True, False))
+        self.assertEqual(self.modes({}), (False, False))
+
+    def test_asked_for(self):
+        self.assertEqual(self.modes(chroma="420"), (True, False))
+        self.assertEqual(self.modes(chroma="444", fps=40), (True, True))
+        for changes in ({"color": "16"}, {"info": {"depth": "18"}}, {"codec": "raw"}):
+            with self.assertRaises(SystemExit):
+                self.modes(chroma="444", **changes)
 
 
 class Pacing(unittest.TestCase):

@@ -24,7 +24,7 @@
 
 #define MAX 256
 // Damaged data may be read a little past its end (see jpeg420_decode()).
-static uint8_t jpg[512 * 1024 + 2048] __attribute__((aligned(4)));
+static uint8_t jpg[1024 * 1024 + 2048] __attribute__((aligned(4)));
 static jpeg420_t dec;
 
 // ------------------------------------------------------------ expected pixels
@@ -46,23 +46,27 @@ static void init_basis(void) {
         }
 }
 
+static int mcu;  // MCU size of the images under test: 16 for 4:2:0, 8 for 4:4:4
+
 static double clamp(double v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 static void expect_mcu(void *ctx, int mx, int my, const int16_t level[6][64]) {
     (void)ctx;
+    const int luma = mcu == 8 ? 1 : 4, share = mcu / 8;
     double s[6][64];
-    for (int b = 0; b < 6; b++)
+    for (int b = 0; b < luma + 2; b++)
         for (int p = 0; p < 64; p++) {
             double v = 128;
             for (int k = 0; k < 64; k++)
-                if (level[b][k]) v += level[b][k] * jm_quant(b >= 4, k) * basis[k][p];
+                if (level[b][k]) v += level[b][k] * jm_quant(b >= luma, k) * basis[k][p];
             s[b][p] = clamp(v);
         }
-    for (int y = 0; y < 16; y++)
-        for (int x = 0; x < 16; x++) {
+    for (int y = 0; y < mcu; y++)
+        for (int x = 0; x < mcu; x++) {
+            const int c = y / share * 8 + x / share;
             const double Y = s[y / 8 * 2 + x / 8][y % 8 * 8 + x % 8];
-            const double cb = s[4][y / 2 * 8 + x / 2] - 128, cr = s[5][y / 2 * 8 + x / 2] - 128;
-            double *o = want[my * 16 + y][mx * 16 + x];
+            const double cb = s[luma][c] - 128, cr = s[luma + 1][c] - 128;
+            double *o = want[my * mcu + y][mx * mcu + x];
             o[0] = clamp(Y + 1.402 * cr);
             o[1] = clamp(Y - 0.344136 * cb - 0.714136 * cr);
             o[2] = clamp(Y + 1.772 * cb);
@@ -77,27 +81,27 @@ static uint8_t drawn[MAX][MAX];
 static int span_lo, span_hi, draws;
 static const uint8_t *recent[8];
 
-static void span(void *ctx, int y, int *lo, int *hi) {
-    CHECK(ctx == got && y % 16 == 0, "span(%d)", y);
+static void span(void *ctx, int y, int h, int *lo, int *hi) {
+    CHECK(ctx == got && h == mcu && y % h == 0, "span(%d, %d)", y, h);
     *lo = span_lo;
     *hi = span_hi;
 }
 
-static void draw(void *ctx, int x, int y, int w, void *px) {
+static void draw(void *ctx, int x, int y, int w, int h, void *px) {
     const uint8_t *const p8 = px;
     const uint16_t *const p16 = px;
-    const int size = w * 16 * JPEG420_BYTES_PER_PIXEL(format), others = JPEG420_BUFFERS(format) - 1;
+    const int size = w * h * JPEG420_BYTES_PER_PIXEL(format), others = JPEG420_BUFFERS(format) - 1;
     CHECK(ctx == got, "context");
-    CHECK(x % 16 == 0 && y % 16 == 0 && w > 0 && w % 16 == 0 && w <= JPEG420_RUN_MCUS(format) * 16, "run %d,%d w %d", x,
-          y, w);
-    CHECK(x >= 0 && x + w <= MAX && y >= 0 && y + 16 <= MAX, "run %d,%d w %d is outside", x, y, w);
+    CHECK(h == mcu && x % h == 0 && y % h == 0 && w > 0 && w % h == 0 && w * h <= JPEG420_RUN_MCUS(format) * 256,
+          "run %d,%d %dx%d", x, y, w, h);
+    CHECK(x >= 0 && x + w <= MAX && y >= 0 && y + h <= MAX, "run %d,%d %dx%d is outside", x, y, w, h);
     CHECK(p8 >= dec.pixels && p8 + size <= dec.pixels + sizeof dec.pixels, "pixels outside the buffers");
     for (int i = 0; i < others && i < draws; i++) {
         const uint8_t *q = recent[(draws - 1 - i) % 8];
         CHECK(p8 + size <= q || q + size <= p8, "buffer overlaps the one used %d runs ago", i + 1);
     }
     recent[draws++ % 8] = p8;
-    for (int i = 0; i < w * 16; i++) {
+    for (int i = 0; i < w * h; i++) {
         got[y + i / w][x + i % w] =
             format == JPEG420_RGB565 ? p16[i] : (uint32_t)(p8[i * 3] << 16 | p8[i * 3 + 1] << 8 | p8[i * 3 + 2]);
         drawn[y + i / w][x + i % w]++;
@@ -154,13 +158,13 @@ static void test_pixels(void) {
             for (int t = 0; t < JM_TABLES; t++)
                 for (unsigned r = 0; r < sizeof restarts / sizeof restarts[0]; r++) {
                     const jm_spec_t s = {sizes[z].w, sizes[z].h, restarts[r], (jm_style_t)style, (jm_tables_t)t,
-                                         (uint32_t)(++images)};
+                                         (uint32_t)(++images), mcu};
                     const int err = decode(make(&s, expect_mcu), MAX);
                     CHECK(err == JPEG420_OK, "%dx%d %s tables %d restart %d: error %d", s.width, s.height,
                           names[style], t, s.restart, err);
                     for (int y = 0; y < MAX; y++)
                         for (int x = 0; x < MAX; x++) {
-                            const bool inside = x < (s.width + 15) / 16 * 16 && y < (s.height + 15) / 16 * 16;
+                            const bool inside = x < (s.width + mcu - 1) / mcu * mcu && y < (s.height + mcu - 1) / mcu * mcu;
                             CHECK(drawn[y][x] == inside, "%dx%d: pixel %d,%d drawn %d times", s.width, s.height, x,
                                   y, drawn[y][x]);
                             if (!inside) continue;
@@ -187,7 +191,7 @@ static void test_pixels(void) {
 // Only blocks that touch the visible columns are drawn, and they come out the same.
 static void test_visible_columns(void) {
     static uint32_t full[MAX][MAX];
-    const jm_spec_t s = {240, 128, 0, JM_MIXED, JM_STANDARD, 77};
+    const jm_spec_t s = {240, 128, 0, JM_MIXED, JM_STANDARD, 77, mcu};
     span_lo = 0, span_hi = MAX - 1;
     CHECK(decode(make(&s, NULL), MAX) == JPEG420_OK, "full image");
     memcpy(full, got, sizeof full);
@@ -199,7 +203,7 @@ static void test_visible_columns(void) {
         CHECK(decode(len, MAX) == JPEG420_OK, "columns %d..%d", span_lo, span_hi);
         for (int y = 0; y < 128; y++)
             for (int x = 0; x < 240; x++) {
-                const bool visible = span_lo <= span_hi && x / 16 >= span_lo / 16 && x / 16 <= span_hi / 16;
+                const bool visible = span_lo <= span_hi && x / mcu >= span_lo / mcu && x / mcu <= span_hi / mcu;
                 CHECK(drawn[y][x] == visible, "columns %d..%d: pixel %d,%d", span_lo, span_hi, x, y);
                 if (visible) CHECK(got[y][x] == full[y][x], "columns %d..%d: pixel %d,%d differs", span_lo, span_hi, x, y);
             }
@@ -209,11 +213,11 @@ static void test_visible_columns(void) {
 
 // Rows from max_h on are not decoded, not even if their data is missing.
 static void test_max_height(void) {
-    const jm_spec_t s = {240, 128, 0, JM_SPARSE, JM_STANDARD, 9};
+    const jm_spec_t s = {240, 128, 0, JM_SPARSE, JM_STANDARD, 9, mcu};
     span_lo = 0, span_hi = MAX - 1;
     for (int h = 1; h <= 144; h += 13) {
         CHECK(decode(make(&s, NULL), h) == JPEG420_OK, "height %d", h);
-        for (int y = 0; y < MAX; y++) CHECK(drawn[y][0] == (y < 128 && y / 16 * 16 < h), "height %d, row %d", h, y);
+        for (int y = 0; y < MAX; y++) CHECK(drawn[y][0] == (y < 128 && y / mcu * mcu < h), "height %d, row %d", h, y);
     }
     printf("height limit: OK\n");
 }
@@ -223,7 +227,7 @@ static void test_max_height(void) {
 // others, a PC does not, so look at the address itself.
 static void test_alignment(void) {
     static uint32_t first[MAX][MAX];
-    const jm_spec_t s = {240, 64, 7, JM_MIXED, JM_STANDARD, 21};
+    const jm_spec_t s = {240, 64, 7, JM_MIXED, JM_STANDARD, 21, mcu};
     span_lo = 0, span_hi = MAX - 1;
     for (int shift = 0; shift < 4; shift++) {
         const uint32_t len = make(&s, NULL);
@@ -244,7 +248,7 @@ static uint32_t find_marker(uint32_t len, uint8_t marker) {
 }
 
 static void test_refused(void) {
-    const jm_spec_t s = {64, 32, 0, JM_SPARSE, JM_STANDARD, 3};
+    const jm_spec_t s = {64, 32, 0, JM_SPARSE, JM_STANDARD, 3, mcu};
     span_lo = 0, span_hi = MAX - 1;
 #define REFUSED(want_err, what, ...)                                            \
     do {                                                                        \
@@ -256,8 +260,9 @@ static void test_refused(void) {
         CHECK(!drawn[0][0], "%s: something was drawn", what);                   \
     } while (0)
     REFUSED(JPEG420_ERR_UNSUPPORTED, "progressive", jpg[sof + 1] = 0xC2);
-    REFUSED(JPEG420_ERR_UNSUPPORTED, "4:4:4", jpg[sof + 11] = 0x11);
+    if (format == JPEG420_RGB565) REFUSED(JPEG420_ERR_UNSUPPORTED, "4:4:4", jpg[sof + 11] = 0x11);
     REFUSED(JPEG420_ERR_UNSUPPORTED, "4:2:2", jpg[sof + 11] = 0x21);
+    REFUSED(JPEG420_ERR_UNSUPPORTED, "large chroma", jpg[sof + 14] = 0x22);
     REFUSED(JPEG420_ERR_UNSUPPORTED, "grayscale", jpg[sof + 9] = 1);
     REFUSED(JPEG420_ERR_UNSUPPORTED, "12-bit samples", jpg[sof + 4] = 12);
     REFUSED(JPEG420_ERR_UNSUPPORTED, "16-bit quantisers", jpg[find_marker(len, 0xDB) + 4] = 0x10);
@@ -273,7 +278,7 @@ static void test_refused(void) {
         CHECK(decode(n, MAX) != JPEG420_OK && !drawn[0][0], "headers cut after %u bytes", (unsigned)n);
     }
     // Most of the picture is missing.
-    const jm_spec_t big = {240, 128, 0, JM_DENSE, JM_STANDARD, 4};
+    const jm_spec_t big = {240, 128, 0, JM_DENSE, JM_STANDARD, 4, mcu};
     const uint32_t len = make(&big, NULL);
     memset(jpg + len / 4, 0, sizeof jpg - len / 4);
     CHECK(decode(len / 4, MAX) == JPEG420_ERR_DATA, "truncated picture was accepted");
@@ -284,7 +289,7 @@ static void test_refused(void) {
 // the sink (checked in draw()). Afterwards it must still decode a good image.
 static void test_damaged(int runs) {
     static uint32_t good[MAX][MAX];
-    const jm_spec_t check = {240, 128, 15, JM_MIXED, JM_STANDARD, 123};
+    const jm_spec_t check = {240, 128, 15, JM_MIXED, JM_STANDARD, 123, mcu};
     uint32_t rng = 4242;
     int refused = 0;
     span_lo = 0, span_hi = MAX - 1;
@@ -293,7 +298,7 @@ static void test_damaged(int runs) {
     for (int i = 0; i < runs; i++) {
         const jm_spec_t s = {16 * jm_range(&rng, 1, 15), 16 * jm_range(&rng, 1, 8), jm_range(&rng, 0, 20),
                              (jm_style_t)jm_range(&rng, 0, JM_STYLES - 1), (jm_tables_t)jm_range(&rng, 0, JM_TABLES - 1),
-                             jm_rand(&rng)};
+                             jm_rand(&rng), mcu};
         uint32_t len = make(&s, NULL);
         len = jm_damage(&rng, jpg, len);
         for (int k = 0; k < 2048; k++) jpg[len + (uint32_t)k] = (uint8_t)jm_rand(&rng);
@@ -309,9 +314,10 @@ static void test_damaged(int runs) {
 int main(int argc, char **argv) {
     init_basis();
     jpeg420_init();
-    for (int f = 0; f < 2; f++) {
+    for (int f = 0; f < 3; f++) {
         format = f ? JPEG420_RGB888 : JPEG420_RGB565;
-        printf("--- %s\n", f ? "RGB888" : "RGB565");
+        mcu = f == 2 ? 8 : 16;
+        printf("--- %s to %s\n", f == 2 ? "4:4:4" : "4:2:0", f ? "RGB888" : "RGB565");
         test_pixels();
         test_visible_columns();
         test_max_height();
