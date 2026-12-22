@@ -3,7 +3,7 @@
 PCの動画を Raspberry Pi Pico 経由で GC9A01（240×240 円形液晶）に表示します。
 
 ```
-PC: ffmpeg → stream.py ──USB CDC──▶ Pico コア0: 受信 → 受信枠×4 ─┬─ 上半分 ──▶ コア1: JPEGデコード ─┐
+PC: ffmpeg → stream.py（JPEG 圧縮）──USB CDC──▶ Pico コア0: 受信 → 受信枠×4 ─┬─ 上半分 ──▶ コア1: JPEGデコード ─┐
                                                                     └─ 下半分 ──▶ コア0: JPEGデコード ─┴─ DMA/SPI ──▶ GC9A01
 ```
 
@@ -11,13 +11,13 @@ PC: ffmpeg → stream.py ──USB CDC──▶ Pico コア0: 受信 → 受信�
 
 | 方式 | 1フレームのサイズ | 上限を決めるもの | 実測（RP2040、200MHz＋RAM実行） |
 |---|---|---|---|
-| `jpeg`（既定） | 約5〜15KB（`--quality` で変わる） | SPI（66.7MHz）。1フレーム約12KBを超えると USB の帯域 | 約85fps（テスト映像） |
+| `jpeg`（既定） | 30fps では最大28KB（`--fps` に合わせて自動で決まる） | SPI（66.7MHz）。1フレーム約12KBを超えると USB の帯域 | 約85fps（テスト映像） |
 | `raw` | 115.2KB（RGB565） | USB の帯域 | 約8.8fps（1.01MB/s） |
 
 ここまでの高速化の経緯と測定結果は [docs/performance-history.md](docs/performance-history.md) にまとめています。
 
 JPEG は既定で、1フレームを上下2枚（240×128 と 240×112）に分けて送ります。
-上半分はコア1、下半分はコア0がそれぞれ並列にデコードします（下半分に付く16行の余白はデコード前に切り落とします）。
+上半分はコア1、下半分はコア0がそれぞれ並列にデコードします。
 コア0はデコードの合間（ブロックを1つ描くごと）にUSBの受信も続けます。
 デコーダは 4:2:0 ベースライン JPEG 専用の自作です（`jpeg420.c`）。ハフマン復号・IDCT・色変換は Cortex-M0+ 用のアセンブリ（`jpeg420_m0.S`）で書き、他のチップでは同じ結果になる C 版を使います。
 1ブロック（16×16画素のかたまり）を最大5個デコードするたびに液晶へDMA転送するため、フレームバッファは使いません。
@@ -25,8 +25,14 @@ JPEG は既定で、1フレームを上下2枚（240×128 と 240×112）に分�
 SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハードウェア SPI では 50MHz）になり、ワードの間に隙間も入りません。
 コア1がフレームNの上半分をキューに積み終えた直後にコア0がフレームNの下半分を描き始め、その間にコア1は次フレームN+1の上半分を並列処理する（フェーズシフト並列同期）ことで、2コア並列を保ったまま中央（128行目）の継ぎ目を抑えています。
 
+画質は、フレームごとに `stream.py` が決めます。`--fps` の速さで USB が運べる大きさ（30fps なら28KB）に収まる範囲で、いちばん良い画質を選びます。
+- USB や Pico の処理が追いつかないときは、フレームを飛ばす前に、1フレームの大きさを自動で減らします。
+- `--quality` で画質の上限を固定できます。固定しても、収まらないフレームだけは画質を下げて送ります。
+
+色は、動画に記録された規格（HD は多くが BT.709）で RGB に直してから JPEG（BT.601）にします。規格の記録がない動画は、高さ720以上なら BT.709、それ未満なら BT.601 とみなします。
+
 色数は、再生の速さに合わせて `stream.py` が選びます（`--color` で固定もできます）。
-- **18bit（26万色）**：`--fps` が約50以下のときの既定です（境目は Pico の SPI クロックから計算し、`LCD_SPI_HZ` を下げると低くなります）。空や肌のなだらかな部分に出る色の段差が減ります。1画素3バイトで送るため、約56fpsが上限です。
+- **18bit（26万色）**：`--fps` が約50以下のときの既定です（境目は Pico の SPI クロックから計算し、`LCD_SPI_HZ` を下げると低くなります）。空や肌のなだらかな部分に出る色の段差が減ります。1画素3バイトで送るため、約56fpsが上限です。各色は、液晶が出せる64段階のうち最も近いものに四捨五入します。
 - **16bit（6.5万色）**：それより速いときと `--benchmark` の既定です。
 
 円形液晶の見えない四隅も利用しています。
@@ -83,9 +89,9 @@ RAM 使用量は RP2040 で 256KB 中 約241KB です（受信枠 96KB、デコ�
 
 ```powershell
 cd host
-pip install -r requirements.txt   # pyserial
+pip install -r requirements.txt   # pyserial、Pillow
 python stream.py video.mp4                      # JPEG で再生（COMポートは自動検出）
-python stream.py video.mp4 --quality 3          # 高画質（2〜31、小さいほど高画質でデータが大きい。既定5）
+python stream.py video.mp4 --quality 5          # 画質の上限を固定する（0.5〜31、小さいほど高画質。既定は自動）
 python stream.py video.mp4 --fps 60             # 60fpsの動画（既定は30fpsに間引く。16bitカラーになる）
 python stream.py video.mp4 --color 16           # 色数を固定する（16 または 18）
 python stream.py video.mp4 --split 1            # 1フレーム1枚のJPEG（コア1だけでデコード）
@@ -101,7 +107,8 @@ python stream.py video.mp4 --null               # Picoなしで PC 側だけ試�
 SPI 待ちは、自コアの直前転送の完了や非同期送信キューの空きを待った時間です。
 Pico の統計は起動時からの累計なので、PC は接続時と終了時の値の差から、その回の実行分だけを計算して `pico (this run)` と表示します。
 途中で Pico が再起動していた場合は、累計を `pico (since Pico boot)` と表示します。
-ffmpeg が PATH 上に必要です。
+`done:` の行の `quality` は、使った画質の平均です（ffmpeg の `-q:v` と同じ目盛りで、0.5 が最高）。
+ffmpeg が PATH 上に必要です（同梱の ffprobe も、動画の色の規格を調べるのに使います）。
 
 ## 通信プロトコル
 
@@ -123,7 +130,7 @@ Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か
 
 ## 調整
 
-- 遅いとき：`-FastClock -Ram` でビルドする、`--quality` を上げる（データが小さくなりデコードも少し速くなる）、Pico 2 を使う
+- 遅いとき：`-FastClock -Ram` でビルドする、`--quality` を 5〜10 に固定する（データが小さくなりデコードも速くなる）、Pico 2 を使う
 - 映像が乱れるとき：`LCD_SPI_HZ` を 50MHz、それでもだめなら 40MHz に下げ、配線を短くする
 - PIO を別の用途に使いたいとき：`LCD_USE_PIO` を0にするとハードウェア SPI で送る（200MHz 動作では 50MHz、テスト映像で約64fps）
 - 左右・上下が反転しているとき：`LCD_MADCTL` を 0x08 / 0x48 / 0x88 / 0xC8 で試す
@@ -137,7 +144,7 @@ Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か
 python firmware/test/run_tests.py
 ```
 
-gcc だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。Pico 用のソースをそのまま PC でコンパイルして調べます。
+gcc だけで動き（`stream.py` のテストには ffmpeg と Pillow も必要）、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。Pico 用のソースをそのまま PC でコンパイルして調べます。
 PR と `master` へのプッシュでは、GitHub Actions が同じテストを自動で実行します（Linux、`--sanitize` でメモリの範囲外アクセスも検査）。
 
 | テスト | 調べること |
@@ -145,7 +152,8 @@ PR と `master` へのプッシュでは、GitHub Actions が同じテストを�
 | `test_proto.c` | プロトコル解析。区切り位置の違い、ゴミデータ、受信枠の不足など |
 | `test_jpeg420.c` | デコーダ（C 版の内側ループ）。テスト内で JPEG を作り、倍精度の IDCT で計算した色と比べる。リスタートマーカー、長い符号、非対応形式、壊れたデータも試す |
 | `test_lcd.c` | 液晶ドライバ。偽の Pico SDK と偽の GC9A01 につなぎ、2つのコアの転送が積んだ順に届くか、送信中のバッファを上書きしないかを調べる。PIO とハードウェア SPI の両方 |
-| `test_jpeg.c` | `stream.py` が実際に送るデータを1画面に組み上げ、円の内側の全画素を確かめる（ffmpeg がなければ飛ばす） |
+| `test_jpeg.c` | `stream.py` が実際に送るデータを1画面に組み上げ、円の内側の全画素を確かめる（ffmpeg か Pillow がなければ飛ばす） |
+| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、JPEG が決めた大きさに収まるか、送信が遅いときの調整（同上） |
 
 `test_jpeg` は、手元の動画でも使えます。
 
@@ -182,5 +190,6 @@ python firmware/test/run_device_test.py            # 書き込んだ後に実行
 | [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) | BSD-3-Clause |
 | [TinyUSB](https://github.com/hathach/tinyusb)（Pico SDK 同梱） | MIT |
 | [pyserial](https://github.com/pyserial/pyserial)（PC側） | BSD-3-Clause |
+| [Pillow](https://github.com/python-pillow/Pillow)（PC側） | MIT-CMU（HPND） |
 
 PC側が呼び出す ffmpeg は外部コマンドとして実行するだけで、このリポジトリには含まれません。

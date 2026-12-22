@@ -126,8 +126,11 @@ static uint32_t make(const jm_spec_t *s, jm_mcu_fn fn) {
 // Distance of a pixel from the exact colour, beyond the rounding to its number of bits.
 static double pixel_error(uint32_t p, const double *w) {
     const double lo5[3] = {(p >> 11) * 8, (p >> 5 & 63) * 4, (p & 31) * 8}, step5[3] = {8, 4, 8};
-    const double lo8[3] = {p >> 16, p >> 8 & 255, p & 255}, step8[3] = {1, 1, 1};
-    const double *lo = format == JPEG420_RGB565 ? lo5 : lo8, *step = format == JPEG420_RGB565 ? step5 : step8;
+    // RGB888 is rounded to the nearest of the panel's 64 levels.
+    const double level = 255.0 / 63, half = level / 2;
+    const double lo6[3] = {(p >> 18) * level - half, (p >> 10 & 63) * level - half, (p >> 2 & 63) * level - half};
+    const double step6[3] = {level, level, level};
+    const double *lo = format == JPEG420_RGB565 ? lo5 : lo6, *step = format == JPEG420_RGB565 ? step5 : step6;
     double e = 0;
     for (int c = 0; c < 3; c++) {
         e = fmax(e, lo[c] - w[c]);
@@ -143,6 +146,7 @@ static void test_pixels(void) {
     static const int restarts[] = {0, 1, 4, 15, 100};
     static const char *const names[] = {"flat", "sparse", "single", "dense", "mixed"};
     int images = 0;
+    double bias[3] = {0}, pixels = 0;
     span_lo = 0, span_hi = MAX - 1;
     for (int style = 0; style < JM_EXTREME; style++) {
         double worst = 0, sum = 0, n = 0;
@@ -164,11 +168,18 @@ static void test_pixels(void) {
                             worst = fmax(worst, e);
                             sum += e;
                             n++;
+                            for (int c = 0; c < 3 && format == JPEG420_RGB888; c++)
+                                bias[c] += (got[y][x] >> (18 - 8 * c) & 63) * 255.0 / 63 - want[y][x][c];
                         }
                 }
         printf("  %-6s blocks: error %.2f average, %.1f worst (of 255)\n", names[style], sum / n, worst);
         // The IDCT's multipliers have 8 fraction bits and the pixel is rounded twice.
-        CHECK(worst <= 4 && sum / n <= (format == JPEG420_RGB565 ? 0.2 : 0.9), "%s blocks are not accurate enough", names[style]);
+        CHECK(worst <= 4 && sum / n <= 0.3, "%s blocks are not accurate enough", names[style]);
+        pixels += n;
+    }
+    if (format == JPEG420_RGB888) {  // RGB565 is cut off, not rounded
+        printf("  average colour is off by %.2f %.2f %.2f\n", bias[0] / pixels, bias[1] / pixels, bias[2] / pixels);
+        for (int c = 0; c < 3; c++) CHECK(fabs(bias[c] / pixels) <= 0.2, "channel %d is too bright or too dark", c);
     }
     printf("pixels: %d images OK\n", images);
 }

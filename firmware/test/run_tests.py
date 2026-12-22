@@ -4,10 +4,12 @@
 With --sanitize they also check every memory access and for undefined
 behaviour. Works on Linux and macOS; gcc for Windows has no such libraries.
 
-The last one decodes what host/stream.py really sends; it needs ffmpeg and is
-skipped without it. The tests on the Pico itself are in device_test.c.
+The last two test host/stream.py and decode what it really sends; they need
+ffmpeg and Pillow and are skipped without. The tests on the Pico itself are in
+device_test.c.
 """
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -46,9 +48,9 @@ def build(name: str, tmp: Path) -> tuple[bool, str]:
 
 def stream_test(tmp: Path) -> tuple[bool, str]:
     report = []
-    for args in (["--quality", "5"], ["--quality", "2", "--split", "1", "--color", "18"],
-                 ["--quality", "2", "--color", "18"], ["--quality", "31", "--no-mask"]):
-        ok, out = run([sys.executable, "-B", STREAM, "testsrc", "--benchmark", "--max-frames", "30", *args,
+    for args in (["--benchmark"], ["--benchmark", "--quality", "2", "--split", "1", "--color", "18"],
+                 ["--color", "18"], ["--benchmark", "--quality", "31", "--no-mask"]):
+        ok, out = run([sys.executable, "-B", STREAM, "testsrc", "--max-frames", "30", *args,
                        "--save", tmp / "stream.bin"])
         if ok:
             ok, out = run([tmp / "test_jpeg.exe", tmp / "stream.bin", tmp / "out.rgb24", "300"])
@@ -76,15 +78,18 @@ def main() -> int:
         tmp = Path(d)
         built = dict(zip(PROGRAMS, pool.map(lambda n: build(n, tmp), PROGRAMS)))
         jobs = {}
+        missing = "ffmpeg" if not shutil.which("ffmpeg") else "Pillow" if not importlib.util.find_spec("PIL") else None
         for name, (ok, out) in built.items():
             if not ok:
                 report(f"{name} (build)", ok, out)
             elif name != "test_jpeg":
                 jobs[name] = pool.submit(run, [tmp / f"{name}.exe"])
-            elif shutil.which("ffmpeg"):
+            elif not missing:
                 jobs[name] = pool.submit(stream_test, tmp)
-            else:
-                print("[skipped] test_jpeg: ffmpeg not found")
+        if missing:
+            print(f"[skipped] test_jpeg, test_stream: {missing} not found")
+        else:
+            jobs["test_stream"] = pool.submit(run, [sys.executable, "-B", TEST / "test_stream.py"])
         for name, job in jobs.items():
             report(name, *job.result())
     print("all tests passed" if not failed else f"FAILED: {', '.join(failed)}")

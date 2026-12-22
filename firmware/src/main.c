@@ -26,8 +26,8 @@
 #include "tusb.h"
 
 // Four receive slots: one being decoded by each core, two being received.
-// One payload is half a JPEG frame (typically 3-8 KB, noise at --quality 2
-// ~18 KB), a whole JPEG frame, or one raw strip.
+// One payload is half a JPEG frame (up to about 15 KB at 30 fps, never more
+// than a slot), a whole JPEG frame, or one raw strip.
 #define NSLOTS 4
 #define SLOT_SIZE (24 * 1024)
 #define RX_TIMEOUT_US 200000  // drop a half-received payload after 200 ms of silence

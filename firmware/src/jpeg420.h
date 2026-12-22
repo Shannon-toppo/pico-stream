@@ -15,7 +15,7 @@ enum {
 
 typedef enum {
     JPEG420_RGB565,  // uint16_t per pixel, native byte order
-    JPEG420_RGB888,  // 3 bytes per pixel: red, green, blue
+    JPEG420_RGB888,  // 3 bytes per pixel: red, green, blue; each rounded to its upper 6 bits
 } jpeg420_format_t;
 
 // Pixels are produced in runs of up to JPEG420_RUN_MCUS(format) 16x16 blocks

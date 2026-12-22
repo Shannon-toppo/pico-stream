@@ -27,7 +27,7 @@
 #define CLIP_LO 256
 #define CLIP_HI 512
 static uint16_t clip_r[CLIP_LO + CLIP_HI], clip_g[CLIP_LO + CLIP_HI], clip_b[CLIP_LO + CLIP_HI];  // RGB565
-static uint8_t clip_8[CLIP_LO + CLIP_HI];  // RGB888, all channels
+static uint8_t clip_8[CLIP_LO + CLIP_HI];  // RGB888, all channels; rounded to 6 bits
 
 // Chroma value -> start of the Y index in the tables above. Green depends on
 // both: the Cb part is a pointer, the Cr part an offset in bytes.
@@ -70,12 +70,14 @@ void jpeg420_init(void) {
         clip_r[i] = (uint16_t)((v & 0xF8) << 8);
         clip_g[i] = (uint16_t)((v & 0xFC) << 3);
         clip_b[i] = (uint16_t)(v >> 3);
-        clip_8[i] = (uint8_t)v;
+        // The panel cuts off the lower 2 bits, and its 0..63 span the same range as
+        // 0..255: round to the nearest of its levels here, where it costs nothing.
+        clip_8[i] = (uint8_t)((v * 63 + 127) / 255 << 2);
     }
     for (int i = 0; i < 256; i++) {
         const int d = i - 128;
-        const int cb_b = CLIP_LO + ((7258 * d + 2048) >> 12), cb_g = CLIP_LO + ((-1409 * d + 1024) >> 12);
-        const int cr_r = CLIP_LO + ((5742 * d + 2048) >> 12), cr_g = (-2925 * d + 1024) >> 12;
+        const int cb_b = CLIP_LO + ((7258 * d + 2048) >> 12), cb_g = CLIP_LO + ((-1409 * d + 2048) >> 12);
+        const int cr_r = CLIP_LO + ((5742 * d + 2048) >> 12), cr_g = (-2925 * d + 2048) >> 12;
         cb_table[JPEG420_RGB565][i] = (cb_entry_t){(const uint8_t *)(clip_g + cb_g), (const uint8_t *)(clip_b + cb_b)};
         cr_table[JPEG420_RGB565][i] = (cr_entry_t){(const uint8_t *)(clip_r + cr_r), cr_g * 2};
         cb_table[JPEG420_RGB888][i] = (cb_entry_t){clip_8 + cb_g, clip_8 + cb_b};

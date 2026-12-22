@@ -3,15 +3,16 @@
 
 Two codecs:
   jpeg (default)  baseline JPEG decoded on the Pico. By default each frame is
-                  sent as two JPEGs (top 240x128, bottom 240x112 + padding) so
-                  both Pico cores decode at once (--split 1: one JPEG/frame)
+                  sent as two JPEGs (top 240x128, bottom 240x112) so both Pico
+                  cores decode at once (--split 1: one JPEG/frame). Every frame
+                  is compressed just enough for USB to keep up with --fps
   raw             uncompressed RGB565 (115 KB/frame), limited by USB bandwidth
 
 Late frames are skipped so playback keeps real-time speed.
 
 Examples:
   python stream.py video.mp4
-  python stream.py video.mp4 --quality 3 --loop --fit pad
+  python stream.py video.mp4 --quality 5 --loop --fit pad
   python stream.py desktop --region 0,0,800,800
   python stream.py testsrc --benchmark
   python stream.py video.mp4 --codec raw
@@ -21,14 +22,19 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import io
+import json
+import queue
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 W = H = 240
 RAW_FRAME_BYTES = W * H * 2
+RGB_FRAME_BYTES = W * H * 3
 MAGIC_RAW = b"PSF1"
 MAGIC_JPEG = b"PSJ1"  # shown with 16 bits per pixel
 MAGIC_JPEG18 = b"PSJ2"  # shown with 18 bits per pixel
@@ -37,15 +43,16 @@ PICO_VID = 0x2E8A
 DEFAULT_MAX_PAYLOAD = 24576  # used only without a device (--null / --save)
 PIXELS_SENT = 48384  # per frame, those inside the round panel
 SPLIT_Y = 128  # top JPEG covers rows 0..127; a multiple of 16 (one 4:2:0 MCU row)
+USB_BYTES_PER_S = 860_000  # planned for JPEG frames: 90 % of what USB really carries
 
 
-def corner_boxes(mcu: int = 16) -> list[str]:
-    """ffmpeg drawbox filters that blank the MCUs lying wholly outside the
-    round panel's inscribed circle.
+def corner_boxes(mcu: int = 16) -> list[tuple[int, int, int, int]]:
+    """The areas (left, top, right, bottom) made of MCUs lying wholly outside
+    the round panel's inscribed circle.
 
-    The boxes follow the 16x16 MCU grid (aligned with both split halves), so
-    no visible MCU changes. A flat MCU costs the Pico almost nothing to decode
-    and shrinks the JPEG; its colour does not matter because it is never seen.
+    They follow the 16x16 MCU grid (aligned with both split halves), so
+    blanking them changes no visible MCU. A flat MCU costs the Pico almost
+    nothing to decode and shrinks the JPEG; its colour is never seen.
     """
     def visible(x: int, y: int) -> bool:  # same test as jpeg_frame.c
         dx, dy = 2 * x - (W - 1), 2 * y - (H - 1)
@@ -58,9 +65,9 @@ def corner_boxes(mcu: int = 16) -> list[str]:
         left = next((i for i, o in enumerate(outside) if not o), len(outside))
         right = next((i for i, o in enumerate(reversed(outside)) if not o), 0)
         if left:
-            boxes.append(f"drawbox=x=0:y={my}:w={left * mcu}:h={mcu}:color=black:t=fill")
+            boxes.append((0, my, left * mcu, my + mcu))
         if right and left < len(outside):
-            boxes.append(f"drawbox=x={W - right * mcu}:y={my}:w={right * mcu}:h={mcu}:color=black:t=fill")
+            boxes.append((W - right * mcu, my, W, my + mcu))
     return boxes
 
 
@@ -204,20 +211,27 @@ def open_device(port: str | None):
 
 
 # --------------------------------------------------------------------------
-# Input side: ffmpeg decodes, scales and re-encodes (JPEG) or converts (raw)
+# Input side: ffmpeg decodes and scales, Pillow makes the JPEGs
 # --------------------------------------------------------------------------
 
 
-def ffmpeg_command(args) -> list[str]:
-    if args.fit == "crop":
-        fit = f"scale={W}:{H}:force_original_aspect_ratio=increase:out_range=full,crop={W}:{H}"
-    else:
-        fit = (
-            f"scale={W}:{H}:force_original_aspect_ratio=decrease:out_range=full,"
-            f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
-        )
+def input_color_matrix(path: str) -> str:
+    """The YUV-to-RGB matrix ffmpeg should use for a file ("auto": the one the
+    file names). Without a name ffmpeg takes BT.601, but HD video is BT.709."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=height,color_space", "-of", "json", path],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        video = json.loads(out)["streams"][0]
+    except (OSError, ValueError, KeyError, IndexError):
+        return "auto"
+    unnamed = video.get("color_space", "unknown") == "unknown"
+    return "bt709" if unnamed and video.get("height", 0) >= 720 else "auto"
 
+
+def ffmpeg_command(args) -> list[str]:
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    matrix = "auto"
     if args.input == "desktop":
         cmd += ["-f", "gdigrab", "-framerate", str(args.fps)]
         if args.region:
@@ -227,116 +241,143 @@ def ffmpeg_command(args) -> list[str]:
     elif args.input == "testsrc":
         cmd += ["-f", "lavfi", "-i", f"testsrc2=size={W}x{H}:rate={args.fps}"]
     else:
+        matrix = input_color_matrix(args.input)
         if args.loop:
             cmd += ["-stream_loop", "-1"]
         cmd += ["-i", args.input]
-    cmd += ["-an"]
-    if args.codec == "jpeg":
-        # Baseline 4:2:0 JPEG, full range: the only kind the Pico's decoder takes.
-        # Fix the pixel format first so the blanking below cannot change how
-        # ffmpeg scales/converts the picture (it would alter visible pixels).
-        vf = f"{fit},fps={args.fps},format=yuv420p"
-        if not args.no_mask:
-            vf += "," + ",".join(corner_boxes())
-        if args.split == 2:
-            # Pad to 240x256 and cut into two 240x128 images, emitted top then
-            # bottom; the bottom's 16 padding rows fall below the LCD and are
-            # never drawn.
-            vf += f",pad={W}:{SPLIT_Y * 2}:0:0,untile=1x2"
-        cmd += ["-vf", f"{vf},format=yuv420p", "-color_range", "pc",
-                "-c:v", "mjpeg", "-q:v", str(args.quality), "-f", "mjpeg", "pipe:1"]
+
+    # Scale and convert to RGB in one step, so the video's own colour matrix is
+    # applied here: a JPEG always means BT.601, HD video is mostly BT.709. The
+    # default flags are faster but make everything about 2 levels of 255 darker.
+    scale = (f"in_color_matrix={matrix}:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,"
+             "format=rgb24")
+    if args.fit == "crop":
+        fit = f"scale={W}:{H}:force_original_aspect_ratio=increase:{scale},crop={W}:{H}"
     else:
-        cmd += ["-vf", f"{fit},fps={args.fps}", "-pix_fmt", "rgb565be", "-f", "rawvideo", "pipe:1"]
-    return cmd
+        fit = f"scale={W}:{H}:force_original_aspect_ratio=decrease:{scale},pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
+    pix_fmt = "rgb24" if args.codec == "jpeg" else "rgb565be"
+    return cmd + ["-an", "-vf", f"{fit},fps={args.fps}", "-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"]
 
 
-class RawFrames:
-    def __init__(self, pipe):
-        self.pipe = pipe
-
-    def __iter__(self):
-        while True:
-            buf = bytearray()
-            while len(buf) < RAW_FRAME_BYTES:
-                chunk = self.pipe.read(RAW_FRAME_BYTES - len(buf))
-                if not chunk:
-                    return
-                buf += chunk
-            yield bytes(buf)
+def raw_frames(pipe, frame_bytes: int):
+    while True:
+        buf = bytearray()
+        while len(buf) < frame_bytes:
+            chunk = pipe.read(frame_bytes - len(buf))
+            if not chunk:
+                return
+            buf += chunk
+        yield bytes(buf)
 
 
-class JpegFrames:
-    """Split ffmpeg's MJPEG output (concatenated JPEG files) into frames.
+# The quantiser steps of ffmpeg's MJPEG encoder at quality 8 (MPEG's intra matrix).
+QUANT_MATRIX = (
+    8, 16, 19, 22, 26, 27, 29, 34,
+    16, 16, 22, 24, 27, 29, 34, 37,
+    19, 22, 26, 27, 29, 34, 34, 38,
+    22, 22, 26, 27, 29, 34, 37, 40,
+    22, 26, 27, 29, 32, 35, 40, 48,
+    26, 27, 29, 32, 35, 40, 48, 58,
+    26, 27, 29, 34, 38, 46, 56, 69,
+    27, 29, 35, 38, 46, 56, 69, 83,
+)
+BEST_QUALITY, WORST_QUALITY = 0.5, 31.0  # at 0.5 most steps are 1 or 2: hardly any loss
 
-    Walks the marker segments up to SOS, then scans the entropy-coded data for
-    the EOI marker, so 0xFFD9 inside a table can't cut a frame short.
+
+def quant_table(quality: float) -> list[int]:
+    """Steps for a quality on the scale of ffmpeg's -q:v. The first one, for a
+    block's mean, is always 2 (ffmpeg: 8): it costs little and avoids banding."""
+    return [2] + [min(255, max(1, round(q * quality / 8))) for q in QUANT_MATRIX[1:]]
+
+
+class JpegEncoder:
+    """Makes the JPEGs of a frame, with the best quality that fits.
+
+    `quality` is the best one to use. A frame that would be larger than
+    `max_frame` bytes, or one of its JPEGs larger than `max_payload`, gets the
+    next coarser one that fits.
     """
 
-    def __init__(self, pipe):
-        self.pipe = pipe
-        self.buf = bytearray()
-        self.eof = False
+    def __init__(self, split: int, mask: bool, quality: float, max_payload: int, max_frame: float):
+        try:
+            from PIL import Image
+        except ImportError:
+            sys.exit("Pillow is missing: pip install -r requirements.txt")
+        self.image = Image
+        self.boxes = corner_boxes() if mask else []
+        self.parts = [(0, 0, W, SPLIT_Y), (0, SPLIT_Y, W, H)] if split == 2 else [(0, 0, W, H)]
+        self.max_payload = max_payload
+        self.max_frame = max_frame
+        self.qualities = [quality]
+        while self.qualities[-1] < WORST_QUALITY:
+            self.qualities.append(min(WORST_QUALITY, self.qualities[-1] * 1.12))
+        self.tables = [quant_table(q) for q in self.qualities]
 
-    def _fill(self, need: int) -> bool:
-        while len(self.buf) < need and not self.eof:
-            chunk = self.pipe.read1(65536) if hasattr(self.pipe, "read1") else self.pipe.read(65536)
-            if not chunk:
-                self.eof = True
+    def encode(self, rgb: bytes) -> tuple[list[bytes], float]:
+        """The JPEGs, top to bottom, and the quality they got."""
+        frame = self.image.frombytes("RGB", (W, H), rgb)
+        for box in self.boxes:
+            frame.paste(0, box)
+        images = [frame.crop(part) for part in self.parts]
+
+        def compress(i: int) -> list[bytes]:
+            jpegs = []
+            for image in images:
+                f = io.BytesIO()
+                # Baseline 4:2:0: the only kind the Pico's decoder takes.
+                image.save(f, "JPEG", qtables=[self.tables[i]], subsampling="4:2:0", optimize=True)
+                jpegs.append(f.getvalue())
+            return jpegs
+
+        # Search for the first quality that fits; the coarsest has to do in any case.
+        lo, hi, best = 0, len(self.tables) - 1, None
+        i = lo  # mostly it is the best one with a fixed quality, and often without
+        while lo < hi:
+            jpegs = compress(i)
+            if sum(map(len, jpegs)) <= self.max_frame and max(map(len, jpegs)) <= self.max_payload:
+                hi, best = i, jpegs
             else:
-                self.buf += chunk
-        return len(self.buf) >= need
+                lo = i + 1
+            i = (lo + hi) // 2
+        return best or compress(hi), self.qualities[hi]
 
-    def _frame_end(self) -> int | None:
-        """Length of the JPEG at the start of buf, reading more as needed."""
-        b = self.buf
-        pos = 2  # after SOI
-        while True:  # header segments
-            if not self._fill(pos + 4):
-                return None
-            if b[pos] != 0xFF:
-                raise ValueError("bad JPEG marker")
-            marker = b[pos + 1]
-            if marker == 0xFF:  # fill byte
-                pos += 1
-                continue
-            seglen = (b[pos + 2] << 8) | b[pos + 3]
-            pos += 2 + seglen
-            if marker == 0xDA:  # SOS: entropy-coded data follows
-                break
-        while True:  # entropy-coded data
-            i = b.find(b"\xff", pos)
-            while i < 0:
-                pos = len(b)
-                if not self._fill(len(b) + 1):
-                    return None
-                i = b.find(b"\xff", pos)
-            if not self._fill(i + 2):
-                return None
-            nxt = b[i + 1]
-            if nxt == 0xD9:
-                return i + 2
-            if nxt == 0x00 or 0xD0 <= nxt <= 0xD7 or nxt == 0xFF:
-                pos = i + 1
-                continue
-            # Another marker (e.g. a second scan): keep scanning past it.
-            pos = i + 2
 
-    def __iter__(self):
-        while True:
-            if not self._fill(2):
-                return
-            if self.buf[:2] != b"\xff\xd8":
-                i = self.buf.find(b"\xff\xd8")
-                if i < 0:
-                    del self.buf[:-1]
-                    continue
-                del self.buf[:i]
-            end = self._frame_end()
-            if end is None:
-                return
-            frame = bytes(self.buf[:end])
-            del self.buf[:end]
-            yield frame
+def frame_budget(fps: float, split: int) -> float:
+    """Bytes per frame that USB can carry at this rate. With one JPEG per frame
+    a single core decodes everything, so it gets half as much."""
+    return USB_BYTES_PER_S / fps * split / 2
+
+
+def adapt_budget(current: float, full: float, busy: float, period: float) -> float:
+    """Next frame's budget after one whose transfer took `busy` seconds. The
+    Pico accepts data only as fast as it can show it, so a slower build or USB
+    connection shows up here: send less then, rather than skip frames."""
+    if busy > 0.95 * period:
+        return max(0.9 * current, 0.1 * full)
+    return min(1.01 * current, full)
+
+
+def prefetch(items, depth: int = 2):
+    """Run an iterator in its own thread, `depth` items ahead: a frame can be
+    encoded while the last one is still being sent."""
+    ready: queue.Queue = queue.Queue(depth)
+
+    def work() -> None:
+        try:
+            for item in items:
+                ready.put((item, None))
+            ready.put((None, None))
+        except BaseException as e:  # raised again in the main thread
+            ready.put((None, e))
+
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        item, error = ready.get()
+        if error:
+            raise error
+        if item is None:
+            return
+        yield item
 
 
 # --------------------------------------------------------------------------
@@ -411,13 +452,24 @@ def format_pico_stats(before: dict, after: dict) -> str:
     return line
 
 
+def jpeg_quality(text: str) -> float | str:
+    if text == "auto":
+        return text
+    value = float(text)
+    if not BEST_QUALITY <= value <= WORST_QUALITY:
+        raise argparse.ArgumentTypeError(f"must be auto or between {BEST_QUALITY} and {WORST_QUALITY:.0f}")
+    return value
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", help="video file, 'desktop' (screen capture) or 'testsrc'")
     ap.add_argument("--port", help="serial port (default: auto-detect)")
     ap.add_argument("--codec", choices=["jpeg", "raw"], default="jpeg", help="frame format (default jpeg)")
-    ap.add_argument("--quality", type=int, default=5,
-                    help="JPEG quality, 2 (best, larger) .. 31 (worst, smaller); default 5")
+    ap.add_argument("--quality", type=jpeg_quality, default="auto",
+                    help=f"JPEG quality, {BEST_QUALITY} (best, larger) .. {WORST_QUALITY:.0f} (worst, smaller), like "
+                         "ffmpeg's -q:v; a frame too large for the frame rate still gets a coarser one. "
+                         "Default auto: always the best that fits (5 with --benchmark)")
     ap.add_argument("--color", choices=["auto", "16", "18"], default="auto",
                     help="bits per pixel on the LCD: 18 has finer gradients but reaches only about 55 fps "
                          "(default: 18 up to about --fps 50, otherwise and with --benchmark 16)")
@@ -438,8 +490,6 @@ def main() -> None:
 
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found on PATH")
-    if not 2 <= args.quality <= 31:
-        sys.exit("--quality must be between 2 and 31")
 
     if args.null:
         sink = NullSink()
@@ -466,21 +516,23 @@ def main() -> None:
     drop = pace and not args.no_drop
     period = 1.0 / args.fps
 
-    proc = subprocess.Popen(ffmpeg_command(args), stdout=subprocess.PIPE, bufsize=0)
+    encoder = None
     if args.codec == "jpeg":
-        frames = JpegFrames(proc.stdout)
-        if args.split == 2:
-            it = iter(frames)
-            frames = zip(it, it)  # (top, bottom) pairs
-        else:
-            frames = ((f,) for f in frames)
+        quality = args.quality if args.quality != "auto" else BEST_QUALITY if pace else 5
+        full_budget = frame_budget(args.fps, args.split) if pace else float("inf")
+        encoder = JpegEncoder(args.split, not args.no_mask, quality, max_payload, full_budget)
+
+    proc = subprocess.Popen(ffmpeg_command(args), stdout=subprocess.PIPE, bufsize=0)
+    if encoder:
+        frames = prefetch(encoder.encode(rgb) for rgb in raw_frames(proc.stdout, RGB_FRAME_BYTES))
     else:
-        frames = RawFrames(proc.stdout)
+        frames = raw_frames(proc.stdout, RAW_FRAME_BYTES)
     mode = f"jpeg x{args.split}, {18 if deep_color else 16}-bit colour," if args.codec == "jpeg" else "raw"
     print(f"streaming {mode} to {sink.name}  (Ctrl+C to stop)")
 
     sent = dropped = too_big = 0
     sent_bytes = 0
+    quality_sum = 0.0
     win_sent, win_bytes, win_t = 0, 0, time.perf_counter()
     total_t0 = win_t
     t0 = None
@@ -497,12 +549,14 @@ def main() -> None:
                 if now < due:
                     time.sleep(due - now)
 
-            if args.codec == "jpeg":
-                if any(len(part) > max_payload for part in frame):
+            if encoder:
+                jpegs, quality = frame
+                if any(len(part) > max_payload for part in jpegs):
                     too_big += 1
                     continue
+                quality_sum += quality
                 packet = b"".join(jpeg_header(0, i * SPLIT_Y, len(part), deep_color) + part
-                                  for i, part in enumerate(frame))
+                                  for i, part in enumerate(jpegs))
             else:
                 parts = []
                 for y in range(0, H, strip_rows):
@@ -511,7 +565,10 @@ def main() -> None:
                     parts.append(frame[y * W * 2:(y + rows) * W * 2])
                 packet = b"".join(parts)
 
+            write_t = time.perf_counter()
             sink.write(packet)
+            if encoder and pace:
+                encoder.max_frame = adapt_budget(encoder.max_frame, full_budget, time.perf_counter() - write_t, period)
             sent += 1
             sent_bytes += len(packet)
             win_sent += 1
@@ -540,10 +597,9 @@ def main() -> None:
     if sent and elapsed > 0:
         print(f"\ndone: {sent} frames in {elapsed:.1f} s = {sent / elapsed:.1f} fps, "
               f"{sent_bytes / elapsed / 1e6:.2f} MB/s, {sent_bytes / sent / 1024:.1f} KB/frame, "
-              f"skipped {dropped}")
+              f"skipped {dropped}" + (f", quality {quality_sum / sent:.1f}" if encoder else ""))
     if too_big:
-        print(f"warning: {too_big} frames had a JPEG larger than {max_payload} bytes and were not sent; "
-              f"raise --quality (e.g. {args.quality + 3})")
+        print(f"warning: {too_big} frames had a JPEG larger than {max_payload} bytes and were not sent")
 
     try:
         stats = sink.query()
