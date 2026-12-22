@@ -84,6 +84,7 @@ typedef struct {
 // Fill the shared colour tables. Call once before decoding.
 void jpeg420_init(void);
 
-// Decode a JPEG held in RAM. The data is modified in the process.
+// Decode a JPEG held in RAM. The data is modified in the process, and with
+// damaged data up to 1.5 KB after its end may be read (but not written).
 // Rows from max_h on are not decoded.
 int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, const jpeg420_sink_t *sink);

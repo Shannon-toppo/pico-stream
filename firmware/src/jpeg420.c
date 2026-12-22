@@ -55,8 +55,12 @@ static const uint16_t aan_scale[64] = {
     8867,  6967,  4799,  2446,  4520,  6270,  5906,  5315,  4520,  3552,  2446,  1247,
 };
 
-// The IDCT output has 5 fraction bits. This makes it unsigned and rounds it.
-#define DC_BIAS ((128 << 5) + 16)
+// Fraction bits of the IDCT (also hard-coded in jpeg420_m0.S). With fewer, the
+// scaled quantiser steps of high frequencies get too coarse; with more, the
+// products could overflow.
+#define FRACTION 8
+// Makes the IDCT output unsigned and rounds it.
+#define DC_BIAS ((128 << FRACTION) + (1 << (FRACTION - 1)))
 
 void jpeg420_init(void) {
     for (int i = 0; i < CLIP_LO + CLIP_HI; i++) {
@@ -250,14 +254,14 @@ static inline int used_columns(uint32_t flags) {
 static inline void row(const int32_t *work, int n, int32_t p[8]) {
     int32_t t[8];
     idct8(work, n, t);
-    p[0] = clamp255((t[0] + t[7]) >> 5);
-    p[1] = clamp255((t[1] + t[6]) >> 5);
-    p[2] = clamp255((t[2] + t[5]) >> 5);
-    p[3] = clamp255((t[3] - t[4]) >> 5);
-    p[4] = clamp255((t[3] + t[4]) >> 5);
-    p[5] = clamp255((t[2] - t[5]) >> 5);
-    p[6] = clamp255((t[1] - t[6]) >> 5);
-    p[7] = clamp255((t[0] - t[7]) >> 5);
+    p[0] = clamp255((t[0] + t[7]) >> FRACTION);
+    p[1] = clamp255((t[1] + t[6]) >> FRACTION);
+    p[2] = clamp255((t[2] + t[5]) >> FRACTION);
+    p[3] = clamp255((t[3] - t[4]) >> FRACTION);
+    p[4] = clamp255((t[3] + t[4]) >> FRACTION);
+    p[5] = clamp255((t[2] - t[5]) >> FRACTION);
+    p[6] = clamp255((t[1] - t[6]) >> FRACTION);
+    p[7] = clamp255((t[0] - t[7]) >> FRACTION);
 }
 
 void jpeg420_rows_c(const int32_t *work, uint16_t *out, uint32_t flags) {
@@ -335,7 +339,7 @@ static bool build_huffman(jpeg420_huff_t *h, const uint8_t *counts, const uint8_
 static void build_dequant(jpeg420_dq_t *dq, const uint8_t *q) {
     for (int k = 0; k < 64 + 16; k++, dq++) {
         const int pos = zigzag[k < 64 ? k : 63], row = pos >> 3, col = pos & 7;
-        dq->quant = k < 64 ? (q[k] * aan_scale[pos]) >> 12 : 0;
+        dq->quant = k < 64 ? (q[k] * aan_scale[pos] + (1 << (16 - FRACTION))) >> (17 - FRACTION) : 0;
         dq->where = (uint32_t)(col * 8 + row) * 4;
         if (row) dq->where |= 1u << (8 + col);
         if (row >= 4) dq->where |= 1u << (16 + col);
@@ -431,7 +435,7 @@ static uint8_t *unstuff(uint8_t *d, const uint8_t *s, const uint8_t *end) {
 // ---------------------------------------------------------------- blocks
 
 // Y of a flat block, limited to what the colour tables cover.
-static inline int32_t flat_level(int32_t dc) { return clamp255(dc >> 5); }
+static inline int32_t flat_level(int32_t dc) { return clamp255(dc >> FRACTION); }
 
 // A block without AC coefficients: every pixel has the same Y.
 static void flat_y(int32_t dc, uint16_t *out, const uint16_t *const (*rgb)[3], uint32_t stride) {
@@ -453,8 +457,8 @@ static void output_mcu(jpeg420_t *j, const uint32_t flags[6], uint16_t *out, uin
     const uint16_t *flat[3];
     const uint32_t chroma = flags[4] | flags[5];
     if (chroma == 0) {
-        const cb_entry_t *b = &cb_table[clamp255(j->coef[4][0] >> 5)];
-        const cr_entry_t *r = &cr_table[clamp255(j->coef[5][0] >> 5)];
+        const cb_entry_t *b = &cb_table[clamp255(j->coef[4][0] >> FRACTION)];
+        const cr_entry_t *r = &cr_table[clamp255(j->coef[5][0] >> FRACTION)];
         flat[0] = r->r;
         flat[1] = b->g + r->g / 2;
         flat[2] = b->b;

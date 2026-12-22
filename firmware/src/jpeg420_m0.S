@@ -468,7 +468,7 @@ col_full:
 
 // ============================================================================
 // Second pass. BUTTERFLY turns the t values into the eight samples, still with
-// 5 fraction bits, and clamps them to 0..8191:
+// 8 fraction bits (FRACTION in jpeg420.c), and clamps them to 0..65535:
 //   r9 r10 r11 r12  samples 0..3      r5 r4 r6 r2  samples 4..7
 // Clobbers r0, r1, r3, r7.
 // ============================================================================
@@ -497,7 +497,7 @@ col_full:
     mov r12, r0
     orrs r1, r0
     orrs r1, r5
-    lsrs r1, #13        // any sample negative or above 8191?
+    lsrs r1, #16        // any sample negative or above 65535?
     beq 9f
     bl clamp_samples
 9:
@@ -522,7 +522,7 @@ col_full:
     .balign 4
     .thumb_func
 clamp_samples:
-    ldr r7, =8191
+    ldr r7, =65535
     CLAMP r2
     CLAMP r4
     CLAMP r5
@@ -542,30 +542,30 @@ clamp_samples:
     ldr r0, [sp, #0]
     mov r1, r9
     mov r3, r10
-    lsrs r1, #5
+    lsrs r1, #8
     lsls r1, #3
     strh r1, [r0, #0]
-    lsrs r3, #5
+    lsrs r3, #8
     lsls r3, #3
     strh r3, [r0, #4]
     mov r1, r11
     mov r3, r12
-    lsrs r1, #5
+    lsrs r1, #8
     lsls r1, #3
     strh r1, [r0, #8]
-    lsrs r3, #5
+    lsrs r3, #8
     lsls r3, #3
     strh r3, [r0, #12]
-    lsrs r5, #5
+    lsrs r5, #8
     lsls r5, #3
     strh r5, [r0, #16]
-    lsrs r4, #5
+    lsrs r4, #8
     lsls r4, #3
     strh r4, [r0, #20]
-    lsrs r6, #5
+    lsrs r6, #8
     lsls r6, #3
     strh r6, [r0, #24]
-    lsrs r2, #5
+    lsrs r2, #8
     lsls r2, #3
     strh r2, [r0, #28]
     adds r0, #32
@@ -629,7 +629,7 @@ rows_c8:
 //   [sp] out  [sp, #4] end of work  [sp, #8] work  [sp, #12] rgb  [sp, #16] stride
 // ============================================================================
 .macro PIXEL off        // r5 = sample
-    lsrs r5, #5
+    lsrs r5, #8
     lsls r5, #1
     ldrh r6, [r2, r5]
     ldrh r7, [r3, r5]
