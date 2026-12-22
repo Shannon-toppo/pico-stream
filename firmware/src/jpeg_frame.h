@@ -15,7 +15,7 @@ void jpeg_frame_init(void);
 // columns outside the visible area are not sent. Each decoder may be used by
 // one core at a time.
 // deep_color shows 18 instead of 16 bits per pixel, which takes 1.5 times as
-// long on the SPI bus.
+// long on the SPI bus. 4:4:4 images are refused without it.
 // on_block (may be NULL) is called after each block of pixels has been handed
 // to the LCD, so a core can do other work (e.g. service USB) while decoding.
 // Returns 0 on success, otherwise a JPEG420_ERR_* code (see jpeg420.h).

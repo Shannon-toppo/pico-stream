@@ -2,7 +2,8 @@
 //
 // Raw:    "PSF1" | x:u16le | y:u16le | w:u16le | h:u16le | w*h*2 bytes RGB565 big-endian
 // JPEG:   "PSJ1" | x:u16le | y:u16le | len:u32le          | len bytes baseline JPEG
-//         "PSJ2"   the same, but shown with 18 instead of 16 bits per pixel
+//         "PSJ2"   the same, but shown with 18 instead of 16 bits per pixel; only
+//                  these may be 4:4:4 instead of 4:2:0
 // Info:   "PSI?"  -> Pico answers one text line ("PSTREAM ...\n")
 // Zero bytes between messages are padding and ignored (the PC adds one when a
 // write would otherwise be an exact multiple of the 64-byte USB packet size).
