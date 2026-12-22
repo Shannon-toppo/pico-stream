@@ -1,8 +1,9 @@
-// Baseline 4:2:0 JPEG decoder for small images, written for the Cortex-M0+.
+// Baseline JPEG decoder for small images, written for the Cortex-M0+.
 //
 // It handles exactly what stream.py sends: 8-bit baseline (SOF0), one
-// interleaved scan, three components with 2x2,1x1,1x1 sampling, optional
-// restart markers. Anything else is refused with an error.
+// interleaved scan, three components with 2x2,1x1,1x1 sampling (4:2:0) or, for
+// RGB888 output only, 1x1,1x1,1x1 (4:4:4), optional restart markers. Anything
+// else is refused with an error.
 #pragma once
 #include <stdint.h>
 
@@ -15,12 +16,13 @@ enum {
 
 typedef enum {
     JPEG420_RGB565,  // uint16_t per pixel, native byte order
-    JPEG420_RGB888,  // 3 bytes per pixel: red, green, blue
+    JPEG420_RGB888,  // 3 bytes per pixel: red, green, blue; each rounded to its upper 6 bits
 } jpeg420_format_t;
 
 // Pixels are produced in runs of up to JPEG420_RUN_MCUS(format) 16x16 blocks
 // (MCUs), into JPEG420_BUFFERS(format) buffers in turn. Both formats share the
-// same 10 KB, so larger pixels get fewer and shorter buffers.
+// same 10 KB, so larger pixels get fewer and shorter buffers. The MCUs of 4:4:4
+// are 8x8 pixels; four times as many make a run, twice as wide and half as high.
 #define JPEG420_BYTES_PER_PIXEL(format) ((format) == JPEG420_RGB888 ? 3 : 2)
 #define JPEG420_RUN_MCUS(format) ((format) == JPEG420_RGB888 ? 4 : 5)
 #define JPEG420_BUFFERS(format) ((format) == JPEG420_RGB888 ? 3 : 4)
@@ -68,6 +70,7 @@ typedef struct {
     const uint16_t *end;
     jpeg420_comp_t comp[3];
     int width, height, restart;
+    int mcu;  // width and height of an MCU: 16 for 4:2:0, 8 for 4:4:4
     jpeg420_format_t format;
     int buf;  // which buffer in pixels[] is next
     int32_t coef[6][64];      // dequantised, column-major, all zero between MCUs
@@ -80,13 +83,13 @@ typedef struct {
 } jpeg420_t;
 
 typedef struct {
-    // Visible columns [*lo, *hi] of the image rows y .. y+15; empty if *hi < *lo.
+    // Visible columns [*lo, *hi] of the image rows y .. y+h-1; empty if *hi < *lo.
     // Blocks outside are parsed but not decoded into pixels.
-    void (*span)(void *ctx, int y, int *lo, int *hi);
-    // `w` x 16 pixels at image position (x, y). The callback may modify them. It
+    void (*span)(void *ctx, int y, int h, int *lo, int *hi);
+    // `w` x `h` pixels at image position (x, y). The callback may modify them. It
     // must not return before the buffer after this one (of the JPEG420_BUFFERS,
     // also across images) is free to be written.
-    void (*draw)(void *ctx, int x, int y, int w, void *px);
+    void (*draw)(void *ctx, int x, int y, int w, int h, void *px);
     void *ctx;
 } jpeg420_sink_t;
 

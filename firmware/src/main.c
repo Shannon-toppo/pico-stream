@@ -26,8 +26,8 @@
 #include "tusb.h"
 
 // Four receive slots: one being decoded by each core, two being received.
-// One payload is half a JPEG frame (typically 3-8 KB, noise at --quality 2
-// ~18 KB), a whole JPEG frame, or one raw strip.
+// One payload is half a JPEG frame (up to about 15 KB at 30 fps, never more
+// than a slot), a whole JPEG frame, or one raw strip.
 #define NSLOTS 4
 #define SLOT_SIZE (24 * 1024)
 #define RX_TIMEOUT_US 200000  // drop a half-received payload after 200 ms of silence
@@ -147,7 +147,7 @@ static void send_info(void) {
     char line[384];
     int n = snprintf(
         line, sizeof line,
-        "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 depth=18 frames=%lu shown=%lu "
+        "PSTREAM 3 %dx%d %s sys=%luMHz spi=%u max=%u jpeg=1 dec=2 depth=18 chroma=444 frames=%lu shown=%lu "
         "c0=%lu c1=%lu avg_us=%lu spi_wait_us=%lu c0_avg_us=%lu c0_wait_us=%lu "
         "c1_avg_us=%lu c1_wait_us=%lu ram=%d jpeg_err=%lu last_err=%lu resyncs=%lu\n",
         LCD_W, LCD_H, CHIP_NAME, (unsigned long)(clock_get_hz(clk_sys) / 1000000),

@@ -11,7 +11,8 @@
 // a frame is complete when the next payload starts at or above the last one.
 //
 // The first payloads are then shown again, all with one decoder and with the
-// colour depth changing from payload to payload. With a third argument, that many randomly damaged copies of the payloads are
+// colour depth changing from payload to payload (4:4:4 has only one: it must be
+// refused with 16 bits). With a third argument, that many randomly damaged copies of the payloads are
 // decoded afterwards: the decoder may refuse them, but must stay in bounds.
 //
 // The frames are written as 240x240 RGB, 8 bits each (ffmpeg: rawvideo, rgb24).
@@ -97,15 +98,15 @@ static image_t plain;
 static int plain_y;
 static jpeg420_format_t plain_format;
 
-static void plain_span(void *ctx, int y, int *lo, int *hi) {
-    (void)ctx, (void)y;
+static void plain_span(void *ctx, int y, int h, int *lo, int *hi) {
+    (void)ctx, (void)y, (void)h;
     *lo = 0;
     *hi = LCD_W - 1;
 }
 
-static void plain_draw(void *ctx, int x, int y, int w, void *px) {
+static void plain_draw(void *ctx, int x, int y, int w, int h, void *px) {
     (void)ctx;
-    for (int i = 0; i < w * 16 && plain_y + y + i / w < LCD_H; i++)
+    for (int i = 0; i < w * h && plain_y + y + i / w < LCD_H; i++)
         get_pixel(plain.px[plain_y + y + i / w][x + i % w], plain_format, px, i);
 }
 
@@ -146,6 +147,12 @@ static uint32_t damage(uint8_t *d, uint32_t len) {
         for (uint32_t i = rnd() % len; i < len; i++) d[i] = (uint8_t)rnd();
         return len;
     }
+}
+
+static bool is_444(const uint8_t *d, uint32_t len) {
+    for (uint32_t i = 2; i + 12 < len; i += 2 + (uint32_t)(d[i + 2] << 8 | d[i + 3]))
+        if (d[i + 1] == 0xC0) return d[i + 11] == 0x11;
+    return false;
 }
 
 #define PAYLOAD_MAX (1 << 20)
@@ -229,7 +236,13 @@ int main(int argc, char **argv) {
     one_decoder = true;  // so blits of the other depth are still on their way
     for (unsigned i = 0; i < samples; i++) {
         memcpy(payload, sample[i], sample_len[i]);
-        show(payload, sample_len[i], 0, sample_y[i], i & 1);
+        const bool only_deep = is_444(payload, sample_len[i]);
+        if (only_deep && !jpeg_frame_show(0, payload, sample_len[i], 0, sample_y[i], false, NULL)) {
+            fprintf(stderr, "4:4:4 with 16 bits per pixel was not refused\n");
+            return 1;
+        }
+        memcpy(payload, sample[i], sample_len[i]);
+        show(payload, sample_len[i], 0, sample_y[i], only_deep || i & 1);
     }
     if (samples) end_frame();
     printf("changing colour depth: OK\n");

@@ -1,4 +1,4 @@
-// Makes small baseline 4:2:0 JPEGs from random DCT coefficients, for the tests.
+// Makes small baseline JPEGs from random DCT coefficients, for the tests.
 //
 // The caller sees the coefficients of every block, so it can compute what the
 // decoder has to produce. No video, no other encoder needed; also runs on the Pico.
@@ -29,9 +29,11 @@ typedef struct {
     jm_style_t style;
     jm_tables_t tables;
     uint32_t seed;
+    int mcu;  // size of an MCU: 16 for 4:2:0, 8 for 4:4:4
 } jm_spec_t;
 
-// Quantised coefficients of one MCU (Y0..Y3, Cb, Cr), each block in zigzag order.
+// Quantised coefficients of one MCU (4:2:0: Y0..Y3, Cb, Cr; 4:4:4: Y, Cb, Cr),
+// each block in zigzag order.
 typedef void (*jm_mcu_fn)(void *ctx, int mx, int my, const int16_t level[6][64]);
 
 static uint32_t jm_rand(uint32_t *s) {
@@ -205,7 +207,7 @@ static uint32_t jm_make(const jm_spec_t *s, uint8_t *buf, uint32_t cap, jm_mcu_f
     jm_byte(&o, 3);
     for (int c = 0; c < 3; c++) {
         jm_byte(&o, (unsigned)c + 1);
-        jm_byte(&o, c ? 0x11 : 0x22);
+        jm_byte(&o, c || s->mcu == 8 ? 0x11 : 0x22);
         jm_byte(&o, c ? 1 : 0);
     }
     for (int ac = 0; ac < 2; ac++)
@@ -237,16 +239,17 @@ static uint32_t jm_make(const jm_spec_t *s, uint8_t *buf, uint32_t cap, jm_mcu_f
     uint32_t rng = s->seed * 2654435761u | 1;
     int pred[3] = {0};
     unsigned index = 0, mcu = 0;
-    for (int my = 0; my < (s->height + 15) / 16; my++)
-        for (int mx = 0; mx < (s->width + 15) / 16; mx++, mcu++) {
+    const int size = s->mcu, luma = size == 8 ? 1 : 4;
+    for (int my = 0; my < (s->height + size - 1) / size; my++)
+        for (int mx = 0; mx < (s->width + size - 1) / size; mx++, mcu++) {
             if (s->restart && mcu && mcu % (unsigned)s->restart == 0) {
                 jm_flush(&o);
                 jm_word(&o, 0xFFD0 + (mcu / (unsigned)s->restart - 1) % 8);
                 memset(pred, 0, sizeof pred);
             }
             int16_t level[6][64];
-            for (int b = 0; b < 6; b++) {
-                const int chroma = b >= 4, comp = chroma ? b - 3 : 0;
+            for (int b = 0; b < luma + 2; b++) {
+                const int chroma = b >= luma, comp = chroma ? b - luma + 1 : 0;
                 jm_levels(s, &rng, chroma, index++, level[b]);
                 jm_block(&o, &huff[0][chroma], &huff[1][chroma], level[b], &pred[comp]);
             }

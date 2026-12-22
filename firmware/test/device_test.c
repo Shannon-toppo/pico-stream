@@ -28,18 +28,18 @@ static jpeg420_t fast_decoder, portable_decoder;
 static uint32_t hash;
 static jpeg420_format_t format;
 
-static void span(void *ctx, int y, int *lo, int *hi) {
-    (void)ctx;
+static void span(void *ctx, int y, int h, int *lo, int *hi) {
+    (void)ctx, (void)h;
     *lo = y / 4;  // some blocks on the left are invisible
     *hi = 239;
 }
 
-static void draw(void *ctx, int x, int y, int w, void *px) {
+static void draw(void *ctx, int x, int y, int w, int h, void *px) {
     (void)ctx;
-    uint32_t h = hash ^ (uint32_t)(x | y << 10 | w << 20);
+    uint32_t sum = hash ^ (uint32_t)(x | y << 10 | w << 20);
     const uint16_t *p = px;
-    for (int i = 0; i < w * 8 * JPEG420_BYTES_PER_PIXEL(format); i++) h = (h ^ p[i]) * 16777619u;
-    hash = h;
+    for (int i = 0; i < w * h / 2 * JPEG420_BYTES_PER_PIXEL(format); i++) sum = (sum ^ p[i]) * 16777619u;
+    hash = sum;
 }
 
 typedef int (*decode_fn)(jpeg420_t *, uint8_t *, uint32_t, int, jpeg420_format_t, const jpeg420_sink_t *);
@@ -55,25 +55,28 @@ static uint32_t run(decode_fn decode, jpeg420_t *j, uint32_t len, int *err, uint
 }
 
 static void test_decoder(int images) {
-    uint32_t rng = 20260101, us_fast[2] = {0}, us_portable[2] = {0};
+    static const char *const kinds[] = {"4:2:0 to RGB565", "4:2:0 to RGB888", "4:4:4 to RGB888"};
+    uint32_t rng = 20260101, us_fast[3] = {0}, us_portable[3] = {0};
     int same = 0, damaged = 0, refused = 0, skipped = 0;
     jpeg420_init();
     portable_init();
     for (int i = 0; i < images; i++) {
+        const int kind = i / JM_STYLES % 3;
+        format = kind ? JPEG420_RGB888 : JPEG420_RGB565;
         const jm_spec_t s = {jm_range(&rng, 1, 240), jm_range(&rng, 1, 128), jm_range(&rng, 0, 1) * jm_range(&rng, 1, 30),
-                             (jm_style_t)(i % JM_STYLES), (jm_tables_t)(i / JM_STYLES % JM_TABLES), jm_rand(&rng)};
+                             (jm_style_t)(i % JM_STYLES), (jm_tables_t)(i / JM_STYLES / 3 % JM_TABLES), jm_rand(&rng),
+                             kind == 2 ? 8 : 16};
         uint32_t len = jm_make(&s, master, JPG_MAX, NULL, NULL);
         if (len > JPG_MAX) {
             skipped++;
             continue;
         }
-        const bool damage = i % 3 == 2;
+        const bool damage = jm_range(&rng, 0, 2) == 2;
         if (damage) len = jm_damage(&rng, master, len), damaged++;
         for (uint32_t k = len; k < sizeof master; k++) master[k] = (uint8_t)jm_rand(&rng);
         int err_fast, err_portable;
-        format = i / 2 & 1 ? JPEG420_RGB888 : JPEG420_RGB565;
-        const uint32_t a = run(jpeg420_decode, &fast_decoder, len, &err_fast, &us_fast[format]);
-        const uint32_t b = run(portable_decode, &portable_decoder, len, &err_portable, &us_portable[format]);
+        const uint32_t a = run(jpeg420_decode, &fast_decoder, len, &err_fast, &us_fast[kind]);
+        const uint32_t b = run(portable_decode, &portable_decoder, len, &err_portable, &us_portable[kind]);
         if (err_fast) refused++;
         if (a == b && err_fast == err_portable && (damage || err_fast == JPEG420_OK)) {
             same++;
@@ -81,14 +84,14 @@ static void test_decoder(int images) {
         }
         failures++;
         printf("FAILED image %d (%s %dx%d restart %d style %d tables %d seed %lu%s): errors %d and %d, hashes %08lX and %08lX\n",
-               i, format == JPEG420_RGB888 ? "RGB888" : "RGB565", s.width, s.height, s.restart, s.style, s.tables, (unsigned long)s.seed, damage ? ", damaged" : "",
+               i, kinds[kind], s.width, s.height, s.restart, s.style, s.tables, (unsigned long)s.seed, damage ? ", damaged" : "",
                err_fast, err_portable, (unsigned long)a, (unsigned long)b);
         if (failures > 5) return;
     }
     printf("decoder: %d images identical to the C version (%d of them damaged, %d refused, %d too large to test)\n", same,
            damaged, refused, skipped);
-    for (int f = 0; f < 2; f++)
-        printf("decoder: %s %lu ms, C version %lu ms\n", f ? "RGB888" : "RGB565", (unsigned long)(us_fast[f] / 1000),
+    for (int f = 0; f < 3; f++)
+        printf("decoder: %s %lu ms, C version %lu ms\n", kinds[f], (unsigned long)(us_fast[f] / 1000),
                (unsigned long)(us_portable[f] / 1000));
 }
 

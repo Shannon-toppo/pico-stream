@@ -627,9 +627,11 @@ rows_c8:
 // void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags,
 //                        const uint8_t *const (*rgb)[3], uint32_t stride)
 // void jpeg420_rows_y888(the same)
+// void jpeg420_rows_y444(the same, but with one chroma sample per pixel)
 //   [sp] out  [sp, #4] end of work  [sp, #8] work  [sp, #12] rgb  [sp, #16] stride
 //
-// Both come from the macro ROWS_Y and differ only in how a pixel is written.
+// All come from the macro ROWS_Y and differ only in how a pixel is written, and
+// how many pixels (`share`, 1 or 2) use the same chroma sample in each direction.
 // ============================================================================
 // Pixel number n of the row: r5 = sample, r2 r3 r4 = tables, r1 = out.
 .macro PIXEL565 n
@@ -653,28 +655,39 @@ rows_c8:
     strb r6, [r1, #(\n * 3 + 2)]
 .endm
 
-.macro LUMA_OUT pixel
+// Before the second pixel of a pair: load its own chroma sample, if it has one.
+.macro SECOND share
+.if \share == 1
+    ldmia r0!, {r2-r4}
+.endif
+.endm
+
+.macro LUMA_OUT pixel, share
     push {r2, r4, r5, r6}
     ldr r1, [sp, #16]
     ldr r0, [sp, #28]
     ldmia r0!, {r2-r4}  // where this chroma sample's Y starts in the R, G, B tables
     mov r5, r9
     \pixel 0
+    SECOND \share
     mov r5, r10
     \pixel 1
     ldmia r0!, {r2-r4}
     mov r5, r11
     \pixel 2
+    SECOND \share
     mov r5, r12
     \pixel 3
     ldmia r0!, {r2-r4}
     ldr r5, [sp, #8]
     \pixel 4
+    SECOND \share
     ldr r5, [sp, #4]
     \pixel 5
     ldmia r0!, {r2-r4}
     ldr r5, [sp, #12]
     \pixel 6
+    SECOND \share
     ldr r5, [sp, #0]
     \pixel 7
     add sp, #16
@@ -683,24 +696,27 @@ rows_c8:
     str r1, [sp, #0]
 .endm
 
-// Each chroma row serves two pixel rows; r0 is 4 samples into the current one.
-.macro NEXT_LUMA_ROW loop
+// With share = 2, each chroma row serves two pixel rows, and r0 is 4 samples into
+// the current one. Otherwise it is at the next row already.
+.macro NEXT_LUMA_ROW loop, share
     ldr r3, [sp, #8]
     adds r3, #32
     str r3, [sp, #8]
     ldr r4, [sp, #4]
     subs r4, r3
     beq 9f
+.if \share == 2
     lsls r4, #26        // rows left: odd -> same chroma row again
     bne 8f
     adds r0, #48
+.endif
     str r0, [sp, #12]
 8:  movs r0, r3
     b \loop
 9:
 .endm
 
-.macro ROWS_Y name, pixel
+.macro ROWS_Y name, pixel, share
 FUNC \name
     SAVE_ALL
     ldr r7, [sp, #36]   // stride
@@ -724,8 +740,8 @@ FUNC \name
     ldmia r0!, {r3, r4}
     IDCT2
     BUTTERFLY
-    LUMA_OUT \pixel
-    NEXT_LUMA_ROW \name\()_2
+    LUMA_OUT \pixel, \share
+    NEXT_LUMA_ROW \name\()_2, \share
 \name\()_end:
     add sp, #20
     RESTORE_ALL
@@ -734,21 +750,22 @@ FUNC \name
     ldmia r0!, {r3-r6}
     IDCT4
     BUTTERFLY
-    LUMA_OUT \pixel
-    NEXT_LUMA_ROW \name\()_4
+    LUMA_OUT \pixel, \share
+    NEXT_LUMA_ROW \name\()_4, \share
     b \name\()_end
     .ltorg
 \name\()_8:
     IDCT8
     BUTTERFLY
-    LUMA_OUT \pixel
-    NEXT_LUMA_ROW \name\()_8
+    LUMA_OUT \pixel, \share
+    NEXT_LUMA_ROW \name\()_8, \share
     b \name\()_end
     .ltorg
 .endm
 
-    ROWS_Y jpeg420_rows_y565, PIXEL565
-    ROWS_Y jpeg420_rows_y888, PIXEL888
+    ROWS_Y jpeg420_rows_y565, PIXEL565, 2
+    ROWS_Y jpeg420_rows_y888, PIXEL888, 2
+    ROWS_Y jpeg420_rows_y444, PIXEL888, 1
 
 // ============================================================================
 // void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint8_t *(*rgb)[3],
