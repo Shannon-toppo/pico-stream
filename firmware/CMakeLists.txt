@@ -28,7 +28,7 @@ target_include_directories(pico_stream PRIVATE
 )
 target_compile_options(pico_stream PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Damaged JPEGs can overflow the decoder's arithmetic; wrap like the assembly does.
-set_source_files_properties(src/jpeg420.c PROPERTIES COMPILE_OPTIONS -fwrapv)
+set_source_files_properties(src/jpeg420.c test/jpeg420_portable.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 
 # Fastest officially supported system clock (SDK feature, RP2040: 200 MHz and
 # the SDK raises the core voltage to 1.15 V itself; RP2350: 150 MHz, the default).
@@ -63,3 +63,29 @@ pico_enable_stdio_usb(pico_stream 0)
 pico_enable_stdio_uart(pico_stream 0)
 
 pico_add_extra_outputs(pico_stream)
+
+# --- tests on the Pico itself (only built on request: --target device_test) --
+# src/ must not be an include directory here: its tusb_config.h would replace
+# the one of the SDK's USB stdio, and the Pico would no longer show up as a port.
+add_executable(device_test EXCLUDE_FROM_ALL
+    test/device_test.c
+    test/jpeg420_portable.c
+    src/jpeg420.c
+    src/jpeg420_m0.S
+)
+target_link_libraries(device_test
+    pico_stdlib
+    hardware_clocks
+    hardware_pio
+    hardware_spi
+    hardware_dma
+)
+if (PICO_STREAM_FAST_CLOCK)
+    target_compile_definitions(device_test PRIVATE PICO_USE_FASTEST_SUPPORTED_CLOCK=1)
+endif ()
+if (PICO_STREAM_RUN_FROM_RAM)
+    pico_set_binary_type(device_test copy_to_ram)
+endif ()
+pico_enable_stdio_usb(device_test 1)
+pico_enable_stdio_uart(device_test 0)
+pico_add_extra_outputs(device_test)

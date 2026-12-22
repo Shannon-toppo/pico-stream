@@ -3,6 +3,10 @@
 // That is the latest moment real DMA could still be reading the buffer, so any
 // premature buffer reuse by the decoder shows up as corrupted pixels.
 //
+// Every finished frame is compared with the same JPEGs decoded without any
+// trimming: all pixels inside the round panel have to be there and be equal.
+// (Whether the decoder itself is right is tested in test_jpeg420.c.)
+//
 // Payloads are decoded alternately with decoder 0 and 1 (as the two cores do);
 // a frame is complete when the next payload starts at or above the last one.
 //
@@ -70,6 +74,39 @@ void lcd_blit_start16(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint
     pixels_sent += (unsigned long long)w * h;
 }
 
+// What the panel should show: the whole image, straight from the decoder.
+static uint8_t plain[LCD_W * LCD_H * 2];
+static int plain_y;
+
+static void plain_span(void *ctx, int y, int *lo, int *hi) {
+    (void)ctx, (void)y;
+    *lo = 0;
+    *hi = LCD_W - 1;
+}
+
+static void plain_draw(void *ctx, int x, int y, int w, uint16_t *px) {
+    (void)ctx;
+    for (int r = 0; r < 16 && plain_y + y + r < LCD_H; r++)
+        for (int c = 0; c < w; c++) {
+            uint8_t *dst = plain + ((plain_y + y + r) * LCD_W + x + c) * 2;
+            dst[0] = (uint8_t)(px[r * w + c] >> 8);
+            dst[1] = (uint8_t)px[r * w + c];
+        }
+}
+
+static bool frame_is_right(unsigned frame) {
+    for (int y = 0; y < LCD_H; y++)
+        for (int x = 0; x < LCD_W; x++) {
+            const int dx = 2 * x - (LCD_W - 1), dy = 2 * y - (LCD_H - 1), i = (y * LCD_W + x) * 2;
+            if (LCD_ROUND && dx * dx + dy * dy > LCD_W * LCD_W) continue;
+            if (memcmp(fb + i, plain + i, 2) == 0) continue;
+            fprintf(stderr, "frame %u: pixel %d,%d is %02X%02X instead of %02X%02X\n", frame, x, y, fb[i],
+                    fb[i + 1], plain[i], plain[i + 1]);
+            return false;
+        }
+    return true;
+}
+
 static uint32_t rng = 88172645u;
 static uint32_t rnd(void) {
     rng ^= rng << 13;
@@ -124,10 +161,17 @@ int main(int argc, char **argv) {
         }
         if (y <= last_y) {  // a new frame starts
             send_all();
+            if (!frame_is_right(frames)) return 1;
             fwrite(fb, 1, sizeof fb, out);
             memset(fb, 0, sizeof fb);
             frames++;
         }
+        static uint8_t copy[sizeof payload];
+        static jpeg420_t plain_decoder;
+        static const jpeg420_sink_t plain_sink = {plain_span, plain_draw, NULL};
+        memcpy(copy, payload, len);
+        plain_y = y;
+        jpeg420_decode(&plain_decoder, copy, len, LCD_H - y, &plain_sink);
         last_y = y;
         unsigned before = blits, hooks_before = hooks;
         current = (int)(payloads & 1);
@@ -147,6 +191,7 @@ int main(int argc, char **argv) {
     }
     if (payloads) {
         send_all();
+        if (!frame_is_right(frames)) return 1;
         fwrite(fb, 1, sizeof fb, out);
         frames++;
     }

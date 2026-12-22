@@ -123,22 +123,43 @@ Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か
 - 左右・上下が反転しているとき：`LCD_MADCTL` を 0x08 / 0x48 / 0x88 / 0xC8 で試す
 - 赤と青が入れ替わっているとき：`LCD_MADCTL` のビット 0x08 を反転する
 
-## テスト（PC上）
+## テスト
+
+### PC上（Pico なし）
+
+```powershell
+python firmware/test/run_tests.py
+```
+
+gcc だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。Pico 用のソースをそのまま PC でコンパイルして調べます。
+
+| テスト | 調べること |
+|---|---|
+| `test_proto.c` | プロトコル解析。区切り位置の違い、ゴミデータ、受信枠の不足など |
+| `test_jpeg420.c` | デコーダ（C 版の内側ループ）。テスト内で JPEG を作り、倍精度の IDCT で計算した色と比べる。リスタートマーカー、長い符号、非対応形式、壊れたデータも試す |
+| `test_lcd.c` | 液晶ドライバ。偽の Pico SDK と偽の GC9A01 につなぎ、2つのコアの転送が積んだ順に届くか、送信中のバッファを上書きしないかを調べる。PIO とハードウェア SPI の両方 |
+| `test_jpeg.c` | `stream.py` が実際に送るデータを1画面に組み上げ、円の内側の全画素を確かめる（ffmpeg がなければ飛ばす） |
+
+`test_jpeg` は、手元の動画でも使えます。
 
 ```powershell
 cd firmware/test
-gcc -I../src test_proto.c ../src/proto.c -o test_proto; ./test_proto     # プロトコル解析
-```
-
-JPEG の描画経路は、Pico 用の `jpeg_frame.c` と `jpeg420.c` をそのまま PC でコンパイルして確認します（PC では C 版の内側ループを使います）。
-液晶は偽物で代用し、キューに積んだ転送をぎりぎりまで遅らせて、送信中のバッファを上書きしていないかを調べます。
-上下分割のストリームでは、2つのデコーダを交互に使って1枚の画面に組み上げます。
-
-```powershell
 gcc -O2 -fwrapv -I../src test_jpeg.c ../src/jpeg_frame.c ../src/jpeg420.c -o test_jpeg
 python ../../host/stream.py video.mp4 --save j.bin
-./test_jpeg j.bin out.rgb565be         # 最後に 3000 を付けると、壊した JPEG も3000件試す
+./test_jpeg j.bin out.rgb565be
 ```
+
+### 実機
+
+アセンブリ版のデコーダが C 版と完全に同じ結果になるか、液晶が今の SPI クロックで正しく受け取れているかを調べます。
+配線や液晶モジュールを替えて映像が乱れるときの確認にも使えます。
+
+```powershell
+.\firmware\build.ps1 -FastClock -Ram -DeviceTest   # → firmware/build/device_test.uf2
+python firmware/test/run_device_test.py            # 書き込んだ後に実行（約12秒）
+```
+
+終わったら `pico_stream.uf2` を書き込み直してください。
 
 ## ライセンス
 
