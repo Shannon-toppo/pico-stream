@@ -49,14 +49,13 @@ SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハード�
 3. Pico の BOOTSEL を押しながら USB につなぎ、出てきたドライブへ `.uf2` をコピーします。再起動して液晶にカラーバーが出れば成功です。
    Mac の Finder でコピーに失敗するときは、ターミナルで `cp -X <ファイル名>.uf2 /Volumes/RPI-RP2/` を試してください。
 4. PC に Python 3.9 以降と ffmpeg を入れ、展開したフォルダで次を実行します。
+   Mac では、代わりに [Mac で使うとき](#mac-で使うとき) の手順で準備してください（次のままでは `pip` が見つからないことがあります）。
 
    ```powershell
    cd host
    pip install -r requirements.txt
    python stream.py video.mp4
    ```
-
-   Mac では [Mac で使うとき](#mac-で使うとき) の手順で準備します。
 
 ほかの使い方は [PC側](#pc側)、映像が乱れるときやコマ落ちするときは [調整](#調整) を見てください。
 書き込みに失敗したり起動しなかったりしても、BOOTSEL を押しながらつなげば別の `.uf2` を書き込めます。
@@ -175,6 +174,7 @@ Homebrew の `arm-none-eabi-gcc` には C の標準ライブラリが入って�
 ## PC側
 
 Python 3.9 以降と、PATH の通った ffmpeg が必要です。ffmpeg に同梱の ffprobe も動画の色の規格を調べるのに使います。
+Mac では、先に [Mac で使うとき](#mac-で使うとき) の手順で準備してください。
 
 ```powershell
 cd host
@@ -206,6 +206,7 @@ Pico の統計は起動時からの累計なので、PC は接続時と終了時
 
 [Homebrew](https://brew.sh/ja/) で ffmpeg を入れ、Python のライブラリは仮想環境（venv）に入れます。
 Homebrew の Python は、仮想環境の外での `pip install` を受け付けません。
+`pip` や `python` が見つからない（`command not found`）と出たら、仮想環境に入っていません。仮想環境の外では、多くの場合 `pip3` と `python3` という名前でしか使えません。下の手順で仮想環境を作り、`source` の行を実行してください。
 
 ```bash
 brew install ffmpeg
