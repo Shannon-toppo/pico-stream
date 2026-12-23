@@ -626,12 +626,14 @@ rows_c8:
 // ============================================================================
 // void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags,
 //                        const uint8_t *const (*rgb)[3], uint32_t stride)
-// void jpeg420_rows_y888(the same)
-// void jpeg420_rows_y444(the same, but with one chroma sample per pixel)
+// void jpeg420_rows_y888(the same, int32_t flip)
+// void jpeg420_rows_y444(like y888, but with one chroma sample per pixel)
 //   [sp] out  [sp, #4] end of work  [sp, #8] work  [sp, #12] rgb  [sp, #16] stride
+//   [sp, #20] flip  r8 dither of the current row (neither with RGB565)
 //
-// All come from the macro ROWS_Y and differ only in how a pixel is written, and
-// how many pixels (`share`, 1 or 2) use the same chroma sample in each direction.
+// All come from the macro ROWS_Y and differ only in how a pixel is written,
+// how many pixels (`share`, 1 or 2) use the same chroma sample in each direction,
+// and whether they can dither.
 // ============================================================================
 // Pixel number n of the row: r5 = sample, r2 r3 r4 = tables, r1 = out.
 .macro PIXEL565 n
@@ -716,21 +718,43 @@ rows_c8:
 9:
 .endm
 
-.macro ROWS_Y name, pixel, share
+// Before BUTTERFLY: add the dither to the even samples of the row, subtract it from
+// the odd ones, and get the next row's. 9 cycles.
+.macro DITHER_ROW
+    mov r7, r8
+    adds r2, r7
+    subs r6, r7
+    adds r4, r7
+    adds r5, r7
+    ldr r3, [sp, #20]
+    eors r7, r3
+    mov r8, r7
+.endm
+
+.macro ROWS_Y name, pixel, share, dither
 FUNC \name
     SAVE_ALL
     ldr r7, [sp, #36]   // stride
     movs r5, r3
+.if \dither
+    ldr r6, [sp, #40]   // flip
+    asrs r4, r6, #2
+    subs r4, r6, r4
+    mov r8, r4
+.endif
     USED_COLUMNS
     movs r4, #255
     adds r4, #1
     adds r4, r0
-    sub sp, #20
+    sub sp, #24
     str r1, [sp, #0]
     str r4, [sp, #4]
     str r0, [sp, #8]
     str r5, [sp, #12]
     str r7, [sp, #16]
+.if \dither
+    str r6, [sp, #20]
+.endif
     cmp r3, #4
     blo \name\()_2
     beq 1f
@@ -739,16 +763,22 @@ FUNC \name
 \name\()_2:
     ldmia r0!, {r3, r4}
     IDCT2
+.if \dither
+    DITHER_ROW
+.endif
     BUTTERFLY
     LUMA_OUT \pixel, \share
     NEXT_LUMA_ROW \name\()_2, \share
 \name\()_end:
-    add sp, #20
+    add sp, #24
     RESTORE_ALL
     .ltorg
 \name\()_4:
     ldmia r0!, {r3-r6}
     IDCT4
+.if \dither
+    DITHER_ROW
+.endif
     BUTTERFLY
     LUMA_OUT \pixel, \share
     NEXT_LUMA_ROW \name\()_4, \share
@@ -756,6 +786,9 @@ FUNC \name
     .ltorg
 \name\()_8:
     IDCT8
+.if \dither
+    DITHER_ROW
+.endif
     BUTTERFLY
     LUMA_OUT \pixel, \share
     NEXT_LUMA_ROW \name\()_8, \share
@@ -763,9 +796,9 @@ FUNC \name
     .ltorg
 .endm
 
-    ROWS_Y jpeg420_rows_y565, PIXEL565, 2
-    ROWS_Y jpeg420_rows_y888, PIXEL888, 2
-    ROWS_Y jpeg420_rows_y444, PIXEL888, 1
+    ROWS_Y jpeg420_rows_y565, PIXEL565, 2, 0
+    ROWS_Y jpeg420_rows_y888, PIXEL888, 2, 1
+    ROWS_Y jpeg420_rows_y444, PIXEL888, 1, 1
 
 // ============================================================================
 // void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint8_t *(*rgb)[3],

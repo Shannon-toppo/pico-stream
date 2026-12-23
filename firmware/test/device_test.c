@@ -55,17 +55,19 @@ static uint32_t run(decode_fn decode, jpeg420_t *j, uint32_t len, int *err, uint
 }
 
 static void test_decoder(int images) {
-    static const char *const kinds[] = {"4:2:0 to RGB565", "4:2:0 to RGB888", "4:4:4 to RGB888"};
-    uint32_t rng = 20260101, us_fast[3] = {0}, us_portable[3] = {0};
+    enum { KINDS = 5 };
+    static const char *const kinds[KINDS] = {"4:2:0 to RGB565", "4:2:0 to RGB888", "4:4:4 to RGB888",
+                                             "4:2:0 to RGB888, dithered", "4:4:4 to RGB888, dithered"};
+    uint32_t rng = 20260101, us_fast[KINDS] = {0}, us_portable[KINDS] = {0};
     int same = 0, damaged = 0, refused = 0, skipped = 0;
     jpeg420_init();
     portable_init();
     for (int i = 0; i < images; i++) {
-        const int kind = i / JM_STYLES % 3;
-        format = kind ? JPEG420_RGB888 : JPEG420_RGB565;
+        const int kind = i / JM_STYLES % KINDS;
+        format = kind > 2 ? JPEG420_RGB888_DITHERED : kind ? JPEG420_RGB888 : JPEG420_RGB565;
         const jm_spec_t s = {jm_range(&rng, 1, 240), jm_range(&rng, 1, 128), jm_range(&rng, 0, 1) * jm_range(&rng, 1, 30),
-                             (jm_style_t)(i % JM_STYLES), (jm_tables_t)(i / JM_STYLES / 3 % JM_TABLES), jm_rand(&rng),
-                             kind == 2 ? 8 : 16};
+                             (jm_style_t)(i % JM_STYLES), (jm_tables_t)(i / JM_STYLES / KINDS % JM_TABLES), jm_rand(&rng),
+                             kind == 2 || kind == 4 ? 8 : 16};
         uint32_t len = jm_make(&s, master, JPG_MAX, NULL, NULL);
         if (len > JPG_MAX) {
             skipped++;
@@ -90,7 +92,7 @@ static void test_decoder(int images) {
     }
     printf("decoder: %d images identical to the C version (%d of them damaged, %d refused, %d too large to test)\n", same,
            damaged, refused, skipped);
-    for (int f = 0; f < 3; f++)
+    for (int f = 0; f < KINDS; f++)
         printf("decoder: %s %lu ms, C version %lu ms\n", kinds[f], (unsigned long)(us_fast[f] / 1000),
                (unsigned long)(us_portable[f] / 1000));
 }
@@ -224,7 +226,7 @@ int main(void) {
         }
         failures = 0;
         printf("system clock %lu Hz\n", (unsigned long)clock_get_hz(clk_sys));
-        test_decoder(600);
+        test_decoder(1000);
         test_link(20000, 2000);
         printf("device tests: %s\n", failures ? "FAILED" : "OK");
         stdio_flush();

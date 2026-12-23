@@ -17,15 +17,16 @@ enum {
 typedef enum {
     JPEG420_RGB565,  // uint16_t per pixel, native byte order
     JPEG420_RGB888,  // 3 bytes per pixel: red, green, blue; each rounded to its upper 6 bits
+    JPEG420_RGB888_DITHERED,  // the same, but each 2x2 pixels average closer to the exact colour
 } jpeg420_format_t;
 
 // Pixels are produced in runs of up to JPEG420_RUN_MCUS(format) 16x16 blocks
-// (MCUs), into JPEG420_BUFFERS(format) buffers in turn. Both formats share the
+// (MCUs), into JPEG420_BUFFERS(format) buffers in turn. All formats share the
 // same 10 KB, so larger pixels get fewer and shorter buffers. The MCUs of 4:4:4
 // are 8x8 pixels; four times as many make a run, twice as wide and half as high.
-#define JPEG420_BYTES_PER_PIXEL(format) ((format) == JPEG420_RGB888 ? 3 : 2)
-#define JPEG420_RUN_MCUS(format) ((format) == JPEG420_RGB888 ? 4 : 5)
-#define JPEG420_BUFFERS(format) ((format) == JPEG420_RGB888 ? 3 : 4)
+#define JPEG420_BYTES_PER_PIXEL(format) ((format) == JPEG420_RGB565 ? 2 : 3)
+#define JPEG420_RUN_MCUS(format) ((format) == JPEG420_RGB565 ? 5 : 4)
+#define JPEG420_BUFFERS(format) ((format) == JPEG420_RGB565 ? 4 : 3)
 #define JPEG420_PIXEL_BYTES (4 * 5 * 16 * 16 * 2)
 
 // One Huffman table. Entry layout of fast[] (indexed by the next 9 bits):
@@ -71,7 +72,8 @@ typedef struct {
     jpeg420_comp_t comp[3];
     int width, height, restart;
     int mcu;  // width and height of an MCU: 16 for 4:2:0, 8 for 4:4:4
-    jpeg420_format_t format;
+    jpeg420_format_t format;  // dithered or not, it is JPEG420_RGB888 here
+    int32_t flip;             // DITHER_FLIP (see jpeg420.c), or 0 without dither
     int buf;  // which buffer in pixels[] is next
     int32_t coef[6][64];      // dequantised, column-major, all zero between MCUs
     int32_t work[64];         // between the two IDCT passes
@@ -98,7 +100,7 @@ void jpeg420_init(void);
 
 // Decode a JPEG held in RAM. The data is modified in the process, and with
 // damaged data up to 1.5 KB after its end may be read (but not written).
-// Rows from max_h on are not decoded. When `format` is not the one of the last
-// image, all buffers must be free: they are divided up differently.
+// Rows from max_h on are not decoded. When the last image had another number of
+// bytes per pixel, all buffers must be free: they are divided up differently.
 int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, jpeg420_format_t format,
                    const jpeg420_sink_t *sink);

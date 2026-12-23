@@ -5,6 +5,7 @@
 static const uint8_t MAGIC_RAW[4] = {'P', 'S', 'F', '1'};
 static const uint8_t MAGIC_JPEG[4] = {'P', 'S', 'J', '1'};
 static const uint8_t MAGIC_JPEG18[4] = {'P', 'S', 'J', '2'};
+static const uint8_t MAGIC_DITHERED[4] = {'P', 'S', 'J', '3'};
 static const uint8_t MAGIC_INFO[4] = {'P', 'S', 'I', '?'};
 
 static uint16_t rd16(const uint8_t *b) { return (uint16_t)(b[0] | (b[1] << 8)); }
@@ -81,7 +82,8 @@ static bool parse_header(proto_t *p) {
         f.len = (uint32_t)f.w * f.h * 2;
     } else {
         f.kind = PROTO_KIND_JPEG;
-        f.deep_color = memcmp(p->hdr, MAGIC_JPEG18, 4) == 0;
+        f.dither = memcmp(p->hdr, MAGIC_DITHERED, 4) == 0;
+        f.deep_color = f.dither || memcmp(p->hdr, MAGIC_JPEG18, 4) == 0;
         f.len = rd32(p->hdr + 8);
         if (f.x >= p->disp_w || f.y >= p->disp_h || f.len < 4) return false;
     }
@@ -118,7 +120,7 @@ proto_event_t proto_commit(proto_t *p, size_t n) {
             return PROTO_EV_INFO;
         }
         if (memcmp(p->hdr, MAGIC_RAW, 4) != 0 && memcmp(p->hdr, MAGIC_JPEG, 4) != 0 &&
-            memcmp(p->hdr, MAGIC_JPEG18, 4) != 0) {
+            memcmp(p->hdr, MAGIC_JPEG18, 4) != 0 && memcmp(p->hdr, MAGIC_DITHERED, 4) != 0) {
             drop_first_byte(p);
             continue;
         }

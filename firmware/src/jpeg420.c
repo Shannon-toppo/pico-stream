@@ -67,6 +67,16 @@ static const uint16_t aan_scale[64] = {
 // Makes the IDCT output unsigned and rounds it.
 #define DC_BIAS ((128 << FRACTION) + (1 << (FRACTION - 1)))
 
+// Dither for RGB888: what is added to Y, in whole steps of 255, before the colour
+// tables round to the panel's levels, which are 4 steps apart:
+//     even rows  -1.5  +1.5
+//     odd rows   +0.5  -0.5
+// A level that lies between two of the panel's then becomes a fine mix of both.
+// Along a row only the sign changes, so the IDCT can add it before its last
+// butterflies. XOR with DITHER_FLIP leads from one row's value to the next one's.
+#define DITHER_FLIP (-2 * (1 << FRACTION))
+static inline int32_t first_dither(int32_t flip) { return flip - (flip >> 2); }  // -1.5, or 0 without
+
 void jpeg420_init(void) {
     for (int i = 0; i < CLIP_LO + CLIP_HI; i++) {
         int v = i - CLIP_LO;
@@ -136,14 +146,14 @@ void jpeg420_columns(int32_t *coef, int32_t *work, uint32_t flags);
 void jpeg420_rows_c(const int32_t *work, uint16_t *out, uint32_t flags);
 // Second pass for a Y block, straight to RGB565 or RGB888. `rgb` points at the
 // block's first chroma sample (each covers 2x2 pixels, 8 per row); `stride` in
-// bytes.
+// bytes; `flip` is DITHER_FLIP or 0.
 void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
                        uint32_t stride);
 void jpeg420_rows_y888(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
-                       uint32_t stride);
+                       uint32_t stride, int32_t flip);
 // The same for 4:4:4: one chroma sample per pixel, to RGB888.
 void jpeg420_rows_y444(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
-                       uint32_t stride);
+                       uint32_t stride, int32_t flip);
 // Look both chroma blocks up in cb_table / cr_table.
 void jpeg420_chroma(const uint16_t (*cbcr)[2], const uint8_t *(*rgb)[3], const cb_entry_t *cb,
                     const cr_entry_t *cr);
@@ -288,9 +298,14 @@ static inline int used_columns(uint32_t flags) {
     return cols & 0xF0 ? 8 : cols & 0x0C ? 4 : 2;
 }
 
-static inline void row(const int32_t *work, int n, int fine, int32_t p[8]) {
+// `dither` is added to the even samples and subtracted from the odd ones.
+static inline void row(const int32_t *work, int n, int fine, int32_t dither, int32_t p[8]) {
     int32_t t[8];
     idct8(work, n, t);
+    t[7] += dither;
+    t[6] -= dither;
+    t[5] += dither;
+    t[4] += dither;
     p[0] = sample(t[0] + t[7], fine);
     p[1] = sample(t[1] + t[6], fine);
     p[2] = sample(t[2] + t[5], fine);
@@ -305,7 +320,7 @@ void jpeg420_rows_c(const int32_t *work, uint16_t *out, uint32_t flags) {
     const int n = used_columns(flags);
     for (int r = 0; r < 8; r++, work += 8) {
         int32_t p[8];
-        row(work, n, 0, p);
+        row(work, n, 0, 0, p);
         for (int i = 0; i < 8; i++, out += 2) *out = (uint16_t)(p[i] * 8);
     }
 }
@@ -315,7 +330,7 @@ void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags, const 
     const int n = used_columns(flags);
     for (int r = 0; r < 8; r++, work += 8, out += stride) {
         int32_t p[8];
-        row(work, n, 0, p);
+        row(work, n, 0, 0, p);
         for (int i = 0; i < 8; i++) {
             const uint8_t *const *t = rgb[i / 2];
             ((uint16_t *)out)[i] = (uint16_t)(((const uint16_t *)t[0])[p[i]] | ((const uint16_t *)t[1])[p[i]] |
@@ -326,11 +341,12 @@ void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags, const 
 }
 
 void jpeg420_rows_y888(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
-                       uint32_t stride) {
+                       uint32_t stride, int32_t flip) {
     const int n = used_columns(flags);
-    for (int r = 0; r < 8; r++, work += 8, out += stride) {
+    int32_t dither = first_dither(flip);
+    for (int r = 0; r < 8; r++, work += 8, out += stride, dither ^= flip) {
         int32_t p[8];
-        row(work, n, FINE, p);
+        row(work, n, FINE, dither, p);
         for (int i = 0; i < 8; i++)
             for (int c = 0; c < 3; c++) out[i * 3 + c] = rgb[i / 2][c][p[i]];
         if (r & 1) rgb += 8;
@@ -338,11 +354,12 @@ void jpeg420_rows_y888(const int32_t *work, uint8_t *out, uint32_t flags, const 
 }
 
 void jpeg420_rows_y444(const int32_t *work, uint8_t *out, uint32_t flags, const uint8_t *const (*rgb)[3],
-                       uint32_t stride) {
+                       uint32_t stride, int32_t flip) {
     const int n = used_columns(flags);
-    for (int r = 0; r < 8; r++, work += 8, out += stride, rgb += 8) {
+    int32_t dither = first_dither(flip);
+    for (int r = 0; r < 8; r++, work += 8, out += stride, rgb += 8, dither ^= flip) {
         int32_t p[8];
-        row(work, n, FINE, p);
+        row(work, n, FINE, dither, p);
         for (int i = 0; i < 8; i++)
             for (int c = 0; c < 3; c++) out[i * 3 + c] = rgb[i][c][p[i]];
     }
@@ -495,38 +512,50 @@ static uint8_t *unstuff(uint8_t *d, const uint8_t *s, const uint8_t *end) {
 
 // ---------------------------------------------------------------- blocks
 
-// Y of a flat block, as an index into the colour tables.
-static inline int32_t flat_level(jpeg420_format_t format, int32_t dc) {
-    return sample(dc, format == JPEG420_RGB888 ? FINE : 0);
+// Y of a flat block, as indices into the colour tables: [row & 1][column & 1].
+// Without dither they are all the same.
+typedef int32_t flat_y_t[2][2];
+static inline void flat_level(flat_y_t y, jpeg420_format_t format, int32_t dc, int32_t flip) {
+    const int fine = format == JPEG420_RGB888 ? FINE : 0;
+    int32_t dither = first_dither(flip);
+    for (int r = 0; r < 2; r++, dither ^= flip) {
+        y[r][0] = sample(dc + dither, fine);
+        y[r][1] = sample(dc - dither, fine);
+    }
 }
 
 // Fill w x h pixels with one colour, given by Y (from flat_level()) and the tables
-// of its chroma. w must be 2 or a multiple of 4.
+// of its chroma. w must be 2 or a multiple of 4, h even.
 static void fill(jpeg420_format_t format, uint8_t *out, int w, int h, uint32_t stride, const uint8_t *const rgb[3],
-                 int32_t y) {
+                 const flat_y_t y) {
     if (format == JPEG420_RGB565) {
-        uint32_t p = (uint32_t)(((const uint16_t *)rgb[0])[y] | ((const uint16_t *)rgb[1])[y] |
-                                ((const uint16_t *)rgb[2])[y]);
+        const int32_t i = y[0][0];
+        uint32_t p = (uint32_t)(((const uint16_t *)rgb[0])[i] | ((const uint16_t *)rgb[1])[i] |
+                                ((const uint16_t *)rgb[2])[i]);
         p |= p << 16;
         for (; h > 0; h--, out += stride)
             for (int i = 0; i < w / 2; i++) ((uint32_t *)out)[i] = p;
         return;
     }
-    const uint32_t r = rgb[0][y], g = rgb[1][y], b = rgb[2][y];
-    if (w == 2) {
-        for (; h > 0; h--, out += stride) {
-            out[0] = out[3] = (uint8_t)r;
-            out[1] = out[4] = (uint8_t)g;
-            out[2] = out[5] = (uint8_t)b;
+    for (int first = 0; first < 2; first++, out += stride) {  // the even rows, then the odd ones
+        const int32_t even = y[first][0], odd = y[first][1];
+        const uint32_t r0 = rgb[0][even], g0 = rgb[1][even], b0 = rgb[2][even];
+        const uint32_t r1 = rgb[0][odd], g1 = rgb[1][odd], b1 = rgb[2][odd];
+        uint8_t *line = out;
+        if (w == 2) {
+            for (int i = first; i < h; i += 2, line += 2 * stride) {
+                line[0] = (uint8_t)r0, line[1] = (uint8_t)g0, line[2] = (uint8_t)b0;
+                line[3] = (uint8_t)r1, line[4] = (uint8_t)g1, line[5] = (uint8_t)b1;
+            }
+            continue;
         }
-        return;
-    }
-    // Four pixels are three words.
-    const uint32_t p0 = r | g << 8 | b << 16 | r << 24, p1 = g | b << 8 | r << 16 | g << 24,
-                   p2 = b | r << 8 | g << 16 | b << 24;
-    for (; h > 0; h--, out += stride) {
-        uint32_t *o = (uint32_t *)out;
-        for (int i = 0; i < w / 4; i++, o += 3) o[0] = p0, o[1] = p1, o[2] = p2;
+        // Four pixels are three words.
+        const uint32_t p0 = r0 | g0 << 8 | b0 << 16 | r1 << 24, p1 = g1 | b1 << 8 | r0 << 16 | g0 << 24,
+                       p2 = b0 | r1 << 8 | g1 << 16 | b1 << 24;
+        for (int i = first; i < h; i += 2, line += 2 * stride) {
+            uint32_t *o = (uint32_t *)line;
+            for (int k = 0; k < w / 4; k++, o += 3) o[0] = p0, o[1] = p1, o[2] = p2;
+        }
     }
 }
 
@@ -563,13 +592,14 @@ static void output_mcu444(jpeg420_t *j, const uint32_t flags[3], uint8_t *out, u
         jpeg420_columns(j->coef[0], j->work, flags[0]);
         if (flat_chroma) {  // all samples are the same, so the faster loop for 4:2:0 will do
             jpeg420_chroma_fill(j->rgb, flat);
-            jpeg420_rows_y888(j->work, out, flags[0], rgb, stride);
+            jpeg420_rows_y888(j->work, out, flags[0], rgb, stride, j->flip);
         } else {
-            jpeg420_rows_y444(j->work, out, flags[0], rgb, stride);
+            jpeg420_rows_y444(j->work, out, flags[0], rgb, stride, j->flip);
         }
         return;
     }
-    const int32_t y = flat_level(JPEG420_RGB888, j->coef[0][0]);
+    flat_y_t y;
+    flat_level(y, JPEG420_RGB888, j->coef[0][0], j->flip);
     j->coef[0][0] = 0;
     if (flat_chroma) {
         fill(JPEG420_RGB888, out, 8, 8, stride, flat, y);
@@ -577,9 +607,10 @@ static void output_mcu444(jpeg420_t *j, const uint32_t flags[3], uint8_t *out, u
     }
     for (int r = 0; r < 8; r++, out += stride - 24)
         for (int i = 0; i < 8; i++, rgb++, out += 3) {
-            out[0] = (*rgb)[0][y];
-            out[1] = (*rgb)[1][y];
-            out[2] = (*rgb)[2][y];
+            const int32_t k = y[r & 1][i & 1];
+            out[0] = (*rgb)[0][k];
+            out[1] = (*rgb)[1][k];
+            out[2] = (*rgb)[2][k];
         }
 }
 
@@ -598,10 +629,14 @@ static void output_mcu420(jpeg420_t *j, const uint32_t flags[6], uint8_t *out, u
         const uint8_t *const(*rgb)[3] = (const uint8_t *const(*)[3]) & j->rgb[(i >> 1) * 32 + (i & 1) * 4];
         if (flags[i]) {
             jpeg420_columns(j->coef[i], j->work, flags[i]);
-            (format == JPEG420_RGB565 ? jpeg420_rows_y565 : jpeg420_rows_y888)(j->work, o, flags[i], rgb, stride);
+            if (format == JPEG420_RGB565)
+                jpeg420_rows_y565(j->work, o, flags[i], rgb, stride);
+            else
+                jpeg420_rows_y888(j->work, o, flags[i], rgb, stride, j->flip);
             continue;
         }
-        const int32_t y = flat_level(format, j->coef[i][0]);  // no AC coefficients: one Y for all 8x8 pixels
+        flat_y_t y;  // no AC coefficients: one Y for all 8x8 pixels
+        flat_level(y, format, j->coef[i][0], j->flip);
         j->coef[i][0] = 0;
         if (flat_chroma) {
             fill(format, o, 8, 8, stride, flat, y);
@@ -616,6 +651,11 @@ int jpeg420_decode(jpeg420_t *j, uint8_t *data, uint32_t len, int max_h, jpeg420
                    const jpeg420_sink_t *sink) {
     const int start = parse_header(j, data, len);
     if (start < 0) return -start;
+    j->flip = 0;
+    if (format == JPEG420_RGB888_DITHERED) {
+        j->flip = DITHER_FLIP;
+        format = JPEG420_RGB888;  // which it is in all other respects
+    }
     if (j->mcu == 8 && format != JPEG420_RGB888) return JPEG420_ERR_UNSUPPORTED;
 
     // The bit reader takes 16 bits at a time, so the data must start even.

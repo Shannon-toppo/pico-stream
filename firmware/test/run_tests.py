@@ -49,7 +49,8 @@ def build(name: str, tmp: Path) -> tuple[bool, str]:
 def stream_test(tmp: Path) -> tuple[bool, str]:
     report = []
     for args in (["--benchmark"], ["--benchmark", "--quality", "2", "--split", "1", "--color", "18"],
-                 [], ["--chroma", "420"], ["--benchmark", "--quality", "31", "--no-mask"],
+                 [], ["--chroma", "420"], ["--dither"], ["--chroma", "420", "--dither"],
+                 ["--benchmark", "--quality", "31", "--no-mask"],
                  ["--benchmark", "--quality", "31", "--no-mask", "--color", "18", "--chroma", "444"]):
         ok, out = run([sys.executable, "-B", STREAM, "testsrc", "--max-frames", "30", *args,
                        "--save", tmp / "stream.bin"])

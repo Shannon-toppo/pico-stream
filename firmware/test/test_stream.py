@@ -315,6 +315,26 @@ class Modes(unittest.TestCase):
         self.assertEqual(self.modes({"depth": "18", "sys": "200MHz"}), (True, False))
         self.assertEqual(self.modes({}), (False, False))
 
+    def test_dither(self):
+        for deep_color, dither, info, ok in ((True, True, self.INFO, False), (True, False, self.INFO, True),
+                                             (True, True, {**self.INFO, "dither": "1"}, True),
+                                             (False, True, {**self.INFO, "dither": "1"}, False)):
+            args = Namespace(dither=dither)
+            if ok:
+                stream.check_dither(args, info, deep_color)
+            else:
+                with self.assertRaisesRegex(SystemExit, "--dither needs"):
+                    stream.check_dither(args, info, deep_color)
+        self.assertEqual([stream.jpeg_header(0, 0, 1, *on)[:4] for on in ((), (True,), (True, True))],
+                         [b"PSJ1", b"PSJ2", b"PSJ3"])
+        with tempfile.TemporaryDirectory() as d:
+            for more, magic in (([], b"PSJ2"), (["--dither"], b"PSJ3")):
+                path = Path(d) / "stream.bin"
+                subprocess.run([sys.executable, "-B", stream.__file__, "testsrc", "--max-frames", "1", *more, "--save",
+                                str(path)], stdout=subprocess.DEVNULL, check=True)
+                data = path.read_bytes()
+                self.assertEqual((data[:4], data.count(b"PSJ")), (magic, 2))
+
     def test_asked_for(self):
         self.assertEqual(self.modes(chroma="420"), (True, False))
         self.assertEqual(self.modes(chroma="444", fps=40), (True, True))

@@ -139,9 +139,14 @@ int main(void) {
         s[3] = '2';
         r = feed(&p, s, n, chunk);
         assert(r.frames == 1 && r.last.kind == PROTO_KIND_JPEG && r.last.len == 777 && r.last.deep_color);
+        assert(!r.last.dither);
+        n = put_jpeg(s, 0, 0, 776, 0x42);
+        s[3] = '3';  // dithered as well
+        r = feed(&p, s, n, chunk);
+        assert(r.frames == 1 && r.last.len == 776 && r.last.deep_color && r.last.dither);
         n = put_jpeg(s, 0, 128, 778, 0x43);  // and only for that payload
         r = feed(&p, s, n, chunk);
-        assert(r.frames == 1 && r.last.len == 778 && !r.last.deep_color && p.resyncs == 0);
+        assert(r.frames == 1 && r.last.len == 778 && !r.last.deep_color && !r.last.dither && p.resyncs == 0);
 
         // 3) bad headers are skipped: rect off screen, raw too big for a slot,
         //    JPEG longer than a slot; the valid payload after them still parses

@@ -15,10 +15,12 @@ void jpeg_frame_init(void);
 // columns outside the visible area are not sent. Each decoder may be used by
 // one core at a time.
 // deep_color shows 18 instead of 16 bits per pixel, which takes 1.5 times as
-// long on the SPI bus. 4:4:4 images are refused without it.
+// long on the SPI bus. 4:4:4 images are refused without it. With `dither` as
+// well, colours between two of the panel's levels become a 2x2 pattern of both.
 // on_block (may be NULL) is called after each block of pixels has been handed
 // to the LCD, so a core can do other work (e.g. service USB) while decoding.
 // Returns 0 on success, otherwise a JPEG420_ERR_* code (see jpeg420.h).
 // The last pixels may still be on their way to the panel when it returns; they
 // go out before anything that is drawn later, by either core.
-int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, bool deep_color, void (*on_block)(void));
+int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, bool deep_color, bool dither,
+                    void (*on_block)(void));
