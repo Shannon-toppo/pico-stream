@@ -9,7 +9,7 @@ include(pico_sdk_import.cmake)
 
 # The release version. picotool shows it, the info reply sends it ("fw="), and
 # release.ps1 names the zip after it.
-project(pico_stream VERSION 1.0.0 LANGUAGES C CXX ASM)
+project(pico_stream VERSION 1.1.0 LANGUAGES C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 
 pico_sdk_init()

@@ -244,7 +244,7 @@ Pico は y が画面の上半分（y < 120）のデータをコア1、それ以�
 |---|---|
 | 無圧縮 | `"PSF1"` + x, y, w, h（各 u16 LE）+ w×h×2 バイト（RGB565 BE）。PC は1フレームを帯に分けて送る |
 | JPEG | `"PSJ1"` + x, y（各 u16 LE）+ 長さ（u32 LE）+ ベースライン JPEG（4:2:0 と、`"PSJ2"`、`"PSJ3"` では 4:4:4 も。ほかの形式はエラーとして数え、描かない）。`"PSJ1"` は16bit、`"PSJ2"` は18bitカラー、`"PSJ3"` はディザ付きの18bitカラーで表示する。画面の下にはみ出した部分は描かない |
-| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 fw=1.0.0 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 chroma=444 dither=1 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
+| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 fw=1.1.0 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 chroma=444 dither=1 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
 
 PC は問い合わせの応答に `depth=18` と `chroma=444` があるかを調べ、ファームウェアが 18bit と 4:4:4 に対応しているかを確かめます。どちらもない古いファームウェアには 16bit、4:2:0 で送ります。`--dither` は、応答に `dither=1` がなければエラーになります。`fw=` はファームウェアの版番号です。
 
