@@ -28,6 +28,7 @@ import io
 import json
 import queue
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -172,7 +173,17 @@ class SerialSink:
         # write; a zero byte (skipped by the Pico) makes the last packet short.
         if len(data) % 64 == 0:
             data += b"\0"
-        self.ser.write(data)
+        # On macOS and Linux, Ctrl+C would stop in the middle of the data. The
+        # Pico would then take what comes next (the query for its counters) for
+        # the rest of the frame. So finish writing first.
+        interrupted = []
+        previous = signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
+        try:
+            self.ser.write(data)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
 
     def query(self) -> dict | None:
         """Ask for the device's counters (answered after queued frames)."""
@@ -213,7 +224,7 @@ def open_device(port: str | None):
         if not candidates:
             listing = "\n".join(f"  {p.device}: {p.description}" for p in ports) or "  (none)"
             sys.exit(f"No Pico found. Serial ports:\n{listing}\n"
-                     "Use --port, for example COM3 or /dev/cu.usbmodem1101 (macOS).")
+                     "Use --port, for example COM3 or /dev/cu.usbmodem101 (macOS).")
 
     for dev in candidates:
         try:

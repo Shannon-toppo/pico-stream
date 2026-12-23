@@ -6,6 +6,7 @@ Needs ffmpeg and Pillow. Run by run_tests.py, or directly.
 
 import io
 import random
+import signal
 import subprocess
 import sys
 import tempfile
@@ -161,6 +162,24 @@ class ExitCode(unittest.TestCase):
                 p = self.run_stream(path, "--no-drop", *more)
                 self.assertEqual(p.returncode, 0, p.stdout)
                 self.assertIn("done: 2 frames" if "--max-frames" in more else "done: 5 frames", p.stdout)
+
+
+class Interrupt(unittest.TestCase):
+    def test_ctrl_c_finishes_the_frame(self):
+        """Otherwise the Pico takes the next message for the rest of the frame."""
+        class Port:
+            port, got = "fake", b""
+
+            def write(self, data):
+                self.got += data[:100]
+                signal.raise_signal(signal.SIGINT)
+                self.got += data[100:]
+
+        port, before = Port(), signal.getsignal(signal.SIGINT)
+        with self.assertRaises(KeyboardInterrupt):
+            stream.SerialSink(port, {}).write(b"x" * 1000)
+        self.assertEqual(port.got, b"x" * 1000)
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)
 
 
 class Sizes(unittest.TestCase):

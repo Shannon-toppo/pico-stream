@@ -130,7 +130,7 @@ JPEG デコーダの内側のループは、`-Ram` を付けなくても常に R
 RAM 使用量は RP2040 で 256KB 中 約243KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
 
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
-2回目以降は、COMポート（Mac では `/dev/cu.usbmodem…`）を1200baudで開くと BOOTSEL モードで再起動します。
+2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。Mac では `stty -f /dev/cu.usbmodem101 1200`（ポート名は `ls /dev/cu.usbmodem*` で調べる）を実行します。
 
 ### Mac でビルドする
 
@@ -209,7 +209,8 @@ pip install -r requirements.txt
 python stream.py video.mp4
 ```
 
-使い方は Windows と同じです。ポートを指定するときは `--port /dev/cu.usbmodem1101` のように書きます。名前は `ls /dev/cu.usbmodem*` で調べられます。
+使い方は Windows と同じです。ポートを指定するときは `--port /dev/cu.usbmodem101` のように書きます。名前は `ls /dev/cu.usbmodem*` で調べられます。
+USB 機器の接続を許可するか尋ねられたら、許可してください。BOOTSEL モードの Pico は別の機器として扱われるので、書き込むときにもう一度尋ねられることがあります。
 
 画面キャプチャ（`desktop`）には次の違いがあります。
 
@@ -218,9 +219,14 @@ python stream.py video.mp4
 - `--region` は画素で指定します。Retina ディスプレイでは、スクリーンショットのときなどに表示される座標の2倍です。画面からはみ出す範囲は画面に収まる位置へずらし、画面より大きい範囲はエラーになります。
 - 画面をキャプチャする ffmpeg を同時に2つ動かすと、どちらも映像が届かず止まります。
 
-> [!NOTE]
-> Mac では Pico の実機をつないだ確認をまだしていません。確認したのは、動画の変換、画面キャプチャ、疑似シリアルポートへの送信、PC上のテストです（macOS 27、Apple M5）。
-> `.uf2` は OS に関係なく同じものを使えます。
+Mac（macOS 27、Apple M5）と Pico（RP2040、200MHz＋RAM実行）で測った速さは次のとおりです。
+
+| 方式 | Mac | Windows |
+|---|---|---|
+| `jpeg`（テスト映像、`--benchmark`） | 約84fps | 約85fps |
+| `raw` | 約7.1fps（0.82MB/s） | 約8.8fps（1.01MB/s） |
+
+Mac では USB の転送が約2割遅く、送り方を変えても速くなりませんでした。細かい絵柄の映像では、間に合うように画質が自動で少し下がります。
 
 ## 通信プロトコル
 
