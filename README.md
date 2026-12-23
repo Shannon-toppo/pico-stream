@@ -109,7 +109,7 @@ USB や Pico の処理が追いつかないときは、まず1フレームの大
 
 ## ファームウェアのビルド
 
-Pico SDK 2.2.0 とコンパイラ（Arm GNU Toolchain 14.3）を使います。
+Pico SDK 2.2.0 とコンパイラ（Arm GNU Toolchain 14.3）を使います。Mac での手順は [Mac でビルドする](#mac-でビルドする) を見てください。
 [firmware/build.ps1](firmware/build.ps1) は、SDK が `C:\tools\pico-sdk`、コンパイラが `C:\tools\arm-gnu-toolchain-14.3.rel1` にあるものとして動きます。別の場所にあるときは `-SdkPath` と `-ToolchainBin` で指定してください。
 
 ```powershell
@@ -132,10 +132,34 @@ RAM 使用量は RP2040 で 256KB 中 約243KB です（受信枠 96KB、デコ�
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
 2回目以降は、COMポート（Mac では `/dev/cu.usbmodem…`）を1200baudで開くと BOOTSEL モードで再起動します。
 
+### Mac でビルドする
+
+[firmware/build.sh](firmware/build.sh) を使います。Apple シリコンの Mac が必要です（Arm は 14.3 の Intel Mac 版を配布していません）。
+最初に一度だけ、必要なものを `~/.pico-sdk` に入れます。コンパイラのダウンロードは約140MB です。
+
+```bash
+brew install cmake ninja
+mkdir -p ~/.pico-sdk/sdk ~/.pico-sdk/toolchain/14_3_Rel1
+git clone --depth 1 --branch 2.2.0 https://github.com/raspberrypi/pico-sdk.git ~/.pico-sdk/sdk/2.2.0
+git -C ~/.pico-sdk/sdk/2.2.0 submodule update --init --depth 1 lib/tinyusb
+curl -fL https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-darwin-arm64-arm-none-eabi.tar.xz | tar -xJ --strip-components 1 -C ~/.pico-sdk/toolchain/14_3_Rel1
+```
+
+Homebrew の `arm-none-eabi-gcc` には C の標準ライブラリが入っていないため、使えません。
+
+```bash
+./firmware/build.sh                      # Pico (RP2040)  → firmware/build/pico_stream.uf2
+./firmware/build.sh --board pico2        # Pico 2 (RP2350) → firmware/build-pico2/pico_stream.uf2
+./firmware/build.sh --fast-clock --ram   # 200MHz、RAM で実行（配布している推奨版と同じ設定）
+```
+
+`picotool` がないときは、SDK がビルド用のフォルダごとに自動でダウンロードしてビルドします（ネット接続が必要です）。
+別の場所にあるときは `--sdk-path` と `--toolchain-bin` で指定してください。ほかのオプションは `--help` で表示します。
+
 ### 配布用の zip を作る
 
 ```powershell
-.\release.ps1   # → dist/pico-stream-<版番号>.zip
+.\release.ps1   # → dist/pico-stream-<版番号>.zip（Windows 用）
 ```
 
 `.uf2` 3種類を最初からビルドし、`stream.py`、README、ライセンス文と一緒に zip にまとめます。
@@ -196,7 +220,7 @@ python stream.py video.mp4
 
 > [!NOTE]
 > Mac では Pico の実機をつないだ確認をまだしていません。確認したのは、動画の変換、画面キャプチャ、疑似シリアルポートへの送信、PC上のテストです（macOS 27、Apple M5）。
-> `firmware/build.ps1` と `release.ps1` は Windows 用です。`.uf2` は OS に関係なく同じものを使えます。
+> `.uf2` は OS に関係なく同じものを使えます。
 
 ## 通信プロトコル
 
@@ -260,7 +284,7 @@ python ../../host/stream.py video.mp4 --save j.bin
 配線や液晶モジュールを替えて映像が乱れるときの確認にも使えます。
 
 ```powershell
-.\firmware\build.ps1 -FastClock -Ram -DeviceTest   # → firmware/build/device_test.uf2
+.\firmware\build.ps1 -FastClock -Ram -DeviceTest   # → firmware/build/device_test.uf2（Mac では ./firmware/build.sh --fast-clock --ram --device-test）
 python firmware/test/run_device_test.py            # 書き込んだ後に実行（約12秒）
 ```
 
