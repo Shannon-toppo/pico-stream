@@ -2,6 +2,7 @@ firmware/build*/
 dist/
 firmware/test/*.exe
 __pycache__/
+.venv/
 *.bin
 *.rgb565be
 *.rgb24

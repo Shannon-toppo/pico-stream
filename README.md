@@ -47,6 +47,7 @@ SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハード�
    | `pico2-untested` | Pico 2 | Pico 2 の実機でテストしていないため、動作は保証できない |
 
 3. Pico の BOOTSEL を押しながら USB につなぎ、出てきたドライブへ `.uf2` をコピーします。再起動して液晶にカラーバーが出れば成功です。
+   Mac の Finder でコピーに失敗するときは、ターミナルで `cp -X <ファイル名>.uf2 /Volumes/RPI-RP2/` を試してください。
 4. PC に Python 3.9 以降と ffmpeg を入れ、展開したフォルダで次を実行します。
 
    ```powershell
@@ -54,6 +55,8 @@ SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハード�
    pip install -r requirements.txt
    python stream.py video.mp4
    ```
+
+   Mac では [Mac で使うとき](#mac-で使うとき) の手順で準備します。
 
 ほかの使い方は [PC側](#pc側)、映像が乱れるときやコマ落ちするときは [調整](#調整) を見てください。
 書き込みに失敗したり起動しなかったりしても、BOOTSEL を押しながらつなげば別の `.uf2` を書き込めます。
@@ -106,7 +109,7 @@ USB や Pico の処理が追いつかないときは、まず1フレームの大
 
 ## ファームウェアのビルド
 
-Pico SDK 2.2.0 とコンパイラ（Arm GNU Toolchain 14.3）を使います。
+Pico SDK 2.2.0 とコンパイラ（Arm GNU Toolchain 14.3）を使います。Mac での手順は [Mac でビルドする](#mac-でビルドする) を見てください。
 [firmware/build.ps1](firmware/build.ps1) は、SDK が `C:\tools\pico-sdk`、コンパイラが `C:\tools\arm-gnu-toolchain-14.3.rel1` にあるものとして動きます。別の場所にあるときは `-SdkPath` と `-ToolchainBin` で指定してください。
 
 ```powershell
@@ -127,12 +130,36 @@ JPEG デコーダの内側のループは、`-Ram` を付けなくても常に R
 RAM 使用量は RP2040 で 256KB 中 約243KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
 
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
-2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。
+2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。Mac では `stty -f /dev/cu.usbmodem101 1200`（ポート名は `ls /dev/cu.usbmodem*` で調べる）を実行します。
+
+### Mac でビルドする
+
+[firmware/build.sh](firmware/build.sh) を使います。Apple シリコンの Mac が必要です（Arm は 14.3 の Intel Mac 版を配布していません）。
+最初に一度だけ、必要なものを `~/.pico-sdk` に入れます。コンパイラのダウンロードは約140MB です。
+
+```bash
+brew install cmake ninja
+mkdir -p ~/.pico-sdk/sdk ~/.pico-sdk/toolchain/14_3_Rel1
+git clone --depth 1 --branch 2.2.0 https://github.com/raspberrypi/pico-sdk.git ~/.pico-sdk/sdk/2.2.0
+git -C ~/.pico-sdk/sdk/2.2.0 submodule update --init --depth 1 lib/tinyusb
+curl -fL https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-darwin-arm64-arm-none-eabi.tar.xz | tar -xJ --strip-components 1 -C ~/.pico-sdk/toolchain/14_3_Rel1
+```
+
+Homebrew の `arm-none-eabi-gcc` には C の標準ライブラリが入っていないため、使えません。
+
+```bash
+./firmware/build.sh                      # Pico (RP2040)  → firmware/build/pico_stream.uf2
+./firmware/build.sh --board pico2        # Pico 2 (RP2350) → firmware/build-pico2/pico_stream.uf2
+./firmware/build.sh --fast-clock --ram   # 200MHz、RAM で実行（配布している推奨版と同じ設定）
+```
+
+`picotool` がないときは、SDK がビルド用のフォルダごとに自動でダウンロードしてビルドします（ネット接続が必要です）。
+別の場所にあるときは `--sdk-path` と `--toolchain-bin` で指定してください。ほかのオプションは `--help` で表示します。
 
 ### 配布用の zip を作る
 
 ```powershell
-.\release.ps1   # → dist/pico-stream-<版番号>.zip
+.\release.ps1   # → dist/pico-stream-<版番号>.zip（Windows 用）
 ```
 
 `.uf2` 3種類を最初からビルドし、`stream.py`、README、ライセンス文と一緒に zip にまとめます。
@@ -165,6 +192,41 @@ SPI 待ちは、自コアの直前転送の完了や非同期送信キューの�
 Pico の統計は起動時からの累計なので、PC は接続時と終了時の値の差から、その回の実行分だけを計算して `pico (this run)` と表示します。
 途中で Pico が再起動していた場合は、累計を `pico (since Pico boot)` と表示します。
 `done:` の行の `quality` は使った画質の平均です（ffmpeg の `-q:v` と同じ目盛りで、0.5 が最高）。
+
+終了コードは、ffmpeg が動画を読めなかったときや Pico が見つからないときに1になります。
+
+### Mac で使うとき
+
+[Homebrew](https://brew.sh/ja/) で ffmpeg を入れ、Python のライブラリは仮想環境（venv）に入れます。
+Homebrew の Python は、仮想環境の外での `pip install` を受け付けません。
+
+```bash
+brew install ffmpeg
+cd host
+python3 -m venv .venv
+source .venv/bin/activate         # ターミナルを開くたびに実行する
+pip install -r requirements.txt
+python stream.py video.mp4
+```
+
+使い方は Windows と同じです。ポートを指定するときは `--port /dev/cu.usbmodem101` のように書きます。名前は `ls /dev/cu.usbmodem*` で調べられます。
+USB 機器の接続を許可するか尋ねられたら、許可してください。BOOTSEL モードの Pico は別の機器として扱われるので、書き込むときにもう一度尋ねられることがあります。
+
+画面キャプチャ（`desktop`）には次の違いがあります。
+
+- 「システム設定」→「プライバシーとセキュリティ」→「画面収録とシステムオーディオ録音」で、使っているターミナルアプリを許可し、アプリを起動し直してください。
+- 映すのはメインディスプレイだけです。
+- `--region` は画素で指定します。Retina ディスプレイでは、スクリーンショットのときなどに表示される座標の2倍です。画面からはみ出す範囲は画面に収まる位置へずらし、画面より大きい範囲はエラーになります。
+- 画面をキャプチャする ffmpeg を同時に2つ動かすと、どちらも映像が届かず止まります。
+
+Mac（macOS 27、Apple M5）と Pico（RP2040、200MHz＋RAM実行）で測った速さは次のとおりです。
+
+| 方式 | Mac | Windows |
+|---|---|---|
+| `jpeg`（テスト映像、`--benchmark`） | 約84fps | 約85fps |
+| `raw` | 約7.1fps（0.82MB/s） | 約8.8fps（1.01MB/s） |
+
+Mac では USB の転送が約2割遅く、送り方を変えても速くなりませんでした。細かい絵柄の映像では、間に合うように画質が自動で少し下がります。
 
 ## 通信プロトコル
 
@@ -199,11 +261,11 @@ Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か
 ### PC上（Pico なし）
 
 ```powershell
-python firmware/test/run_tests.py
+python firmware/test/run_tests.py   # Mac では python3
 ```
 
-gcc だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。`stream.py` のテストには ffmpeg と Pillow も必要です。Pico 用のソースをそのまま PC でコンパイルして調べます。
-PR と `master` へのプッシュでは、GitHub Actions が同じテストを自動で実行します（Linux、`--sanitize` でメモリの範囲外アクセスも検査）。
+gcc（Mac では Xcode コマンドラインツールの clang）だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。`stream.py` のテストには ffmpeg と Pillow も必要です。Pico 用のソースをそのまま PC でコンパイルして調べます。
+PR と `master` へのプッシュでは、GitHub Actions が同じテストを自動で実行します（Linux と macOS、`--sanitize` でメモリの範囲外アクセスも検査）。
 
 | テスト | 調べること |
 |---|---|
@@ -211,7 +273,7 @@ PR と `master` へのプッシュでは、GitHub Actions が同じテストを�
 | `test_jpeg420.c` | デコーダ（C 版の内側ループ）。テスト内で 4:2:0 と 4:4:4 の JPEG を作り、倍精度の IDCT で計算した色と比べる。リスタートマーカー、長い符号、非対応形式、壊れたデータも試す |
 | `test_lcd.c` | 液晶ドライバ。偽の Pico SDK と偽の GC9A01 につなぎ、2つのコアの転送が積んだ順に届くか、送信中のバッファを上書きしないかを調べる。PIO とハードウェア SPI の両方 |
 | `test_jpeg.c` | `stream.py` が実際に送るデータを1画面に組み上げ、円の内側の全画素を確かめる（ffmpeg か Pillow がなければ飛ばす） |
-| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、色数と 4:4:4 の自動選択、JPEG が1フレームの上限に収まるか、送信が遅いときの調整（ffmpeg か Pillow がなければ飛ばす） |
+| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、色数と 4:4:4 の自動選択、JPEG が1フレームの上限に収まるか、送信が遅いときの調整、画面キャプチャの範囲指定、終了コード（ffmpeg か Pillow がなければ飛ばす） |
 
 `test_jpeg` は、手元の動画でも使えます。
 
@@ -228,7 +290,7 @@ python ../../host/stream.py video.mp4 --save j.bin
 配線や液晶モジュールを替えて映像が乱れるときの確認にも使えます。
 
 ```powershell
-.\firmware\build.ps1 -FastClock -Ram -DeviceTest   # → firmware/build/device_test.uf2
+.\firmware\build.ps1 -FastClock -Ram -DeviceTest   # → firmware/build/device_test.uf2（Mac では ./firmware/build.sh --fast-clock --ram --device-test）
 python firmware/test/run_device_test.py            # 書き込んだ後に実行（約12秒）
 ```
 

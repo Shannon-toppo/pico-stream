@@ -23,10 +23,12 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import io
 import json
 import queue
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -171,7 +173,17 @@ class SerialSink:
         # write; a zero byte (skipped by the Pico) makes the last packet short.
         if len(data) % 64 == 0:
             data += b"\0"
-        self.ser.write(data)
+        # On macOS and Linux, Ctrl+C would stop in the middle of the data. The
+        # Pico would then take what comes next (the query for its counters) for
+        # the rest of the frame. So finish writing first.
+        interrupted = []
+        previous = signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
+        try:
+            self.ser.write(data)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
 
     def query(self) -> dict | None:
         """Ask for the device's counters (answered after queued frames)."""
@@ -211,7 +223,8 @@ def open_device(port: str | None):
         candidates = [p.device for p in ours + picos]
         if not candidates:
             listing = "\n".join(f"  {p.device}: {p.description}" for p in ports) or "  (none)"
-            sys.exit(f"No Pico found. Serial ports:\n{listing}\nUse --port COMx.")
+            sys.exit(f"No Pico found. Serial ports:\n{listing}\n"
+                     "Use --port, for example COM3 or /dev/cu.usbmodem101 (macOS).")
 
     for dev in candidates:
         try:
@@ -248,15 +261,34 @@ def input_color_matrix(path: str) -> str:
     return "bt709" if unnamed and video.get("height", 0) >= 720 else "auto"
 
 
+def check_screen_permission() -> None:
+    """Without the permission to record the screen, macOS gives ffmpeg neither
+    a picture nor an error, and it would wait forever."""
+    core_graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    core_graphics.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
+    if not core_graphics.CGRequestScreenCaptureAccess():  # macOS asks the user the first time
+        sys.exit("macOS does not let this program record the screen. Allow it for your terminal app in System Settings > "
+                 "Privacy & Security > Screen & System Audio Recording, then restart that app.")
+
+
 def ffmpeg_command(args) -> list[str]:
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     matrix = "auto"
+    cut = ""
     if args.input == "desktop":
-        cmd += ["-f", "gdigrab", "-framerate", str(args.fps)]
-        if args.region:
-            x, y, w, h = (int(v) for v in args.region.split(","))
-            cmd += ["-offset_x", str(x), "-offset_y", str(y), "-video_size", f"{w}x{h}"]
-        cmd += ["-i", "desktop"]
+        x, y, w, h = (int(v) for v in args.region.split(",")) if args.region else (0, 0, 0, 0)
+        if sys.platform == "darwin":
+            # The main display, by name: its number depends on the cameras. It
+            # comes as RGB (bgr0), so no colour matrix has to be guessed.
+            cmd += ["-f", "avfoundation", "-pixel_format", "bgr0", "-capture_cursor", "1",
+                    "-framerate", str(args.fps), "-i", "Capture screen 0:none"]
+            if args.region:  # avfoundation can only capture everything
+                cut = f"crop={w}:{h}:{x}:{y},"
+        else:
+            cmd += ["-f", "gdigrab", "-framerate", str(args.fps)]
+            if args.region:
+                cmd += ["-offset_x", str(x), "-offset_y", str(y), "-video_size", f"{w}x{h}"]
+            cmd += ["-i", "desktop"]
     elif args.input == "testsrc":
         cmd += ["-f", "lavfi", "-i", f"testsrc2=size={W}x{H}:rate={args.fps}"]
     else:
@@ -275,7 +307,7 @@ def ffmpeg_command(args) -> list[str]:
     else:
         fit = f"scale={W}:{H}:force_original_aspect_ratio=decrease:{scale},pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
     pix_fmt = "rgb24" if args.codec == "jpeg" else "rgb565be"
-    return cmd + ["-an", "-vf", f"{fit},fps={args.fps}", "-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"]
+    return cmd + ["-an", "-vf", f"{cut}{fit},fps={args.fps}", "-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"]
 
 
 def raw_frames(pipe, frame_bytes: int):
@@ -504,7 +536,7 @@ def main() -> None:
     ap.add_argument("--fps", type=float, default=30, help="source frame rate to sample at (default 30)")
     ap.add_argument("--fit", choices=["crop", "pad"], default="crop", help="fill the circle or letterbox")
     ap.add_argument("--loop", action="store_true", help="repeat the video forever")
-    ap.add_argument("--region", help="desktop capture area x,y,w,h")
+    ap.add_argument("--region", help="desktop capture area x,y,w,h in pixels (Retina displays: twice the points)")
     ap.add_argument("--no-drop", action="store_true", help="send every frame (slow motion instead of skipping)")
     ap.add_argument("--benchmark", action="store_true", help="send as fast as possible and report throughput")
     ap.add_argument("--max-frames", type=int, default=0, help="stop after this many sent frames")
@@ -514,6 +546,8 @@ def main() -> None:
 
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found on PATH")
+    if args.input == "desktop" and sys.platform == "darwin":
+        check_screen_permission()
 
     if args.null:
         sink = NullSink()
@@ -557,6 +591,7 @@ def main() -> None:
         mode = f"jpeg x{args.split} ({encoder.subsampling}), {18 if deep_color else 16}-bit colour,"
     print(f"streaming {mode} to {sink.name}  (Ctrl+C to stop)")
 
+    ffmpeg_error = 0
     sent = dropped = too_big = 0
     sent_bytes = 0
     quality_sum = 0.0
@@ -614,6 +649,10 @@ def main() -> None:
                 win_sent, win_bytes, win_t = 0, 0, now
             if args.max_frames and sent >= args.max_frames:
                 break
+        else:  # no more frames: the end of the video, or ffmpeg gave up
+            ffmpeg_error = proc.wait()
+            if ffmpeg_error == 255 and sent:  # Ctrl+C, and ffmpeg was faster than Python
+                ffmpeg_error = 0
     except KeyboardInterrupt:
         pass
     finally:
@@ -636,6 +675,8 @@ def main() -> None:
         print(f"(could not read Pico stats: {e})", file=sys.stderr)
     finally:
         sink.close()
+    if ffmpeg_error:
+        sys.exit(f"ffmpeg stopped with an error (exit code {ffmpeg_error}).")
 
 
 if __name__ == "__main__":
