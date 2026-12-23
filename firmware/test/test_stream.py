@@ -13,6 +13,7 @@ import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -97,6 +98,69 @@ class Colours(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertEqual(stream.input_color_matrix("no such file.mp4"), "auto")
+
+
+class Desktop(unittest.TestCase):
+    """Screen capture, without a screen: CI has none, or no permission to record it."""
+
+    def command(self, platform: str, region=None) -> list[str]:
+        args = Namespace(input="desktop", fit="crop", fps=30, codec="jpeg", loop=False, region=region)
+        with mock.patch.object(sys, "platform", platform):
+            return stream.ffmpeg_command(args)
+
+    def test_windows(self):
+        cmd = " ".join(self.command("win32", "100,50,80,60"))
+        self.assertIn("-f gdigrab -framerate 30 -offset_x 100 -offset_y 50 -video_size 80x60 -i desktop", cmd)
+        self.assertNotIn("crop=80:60", cmd)
+        self.assertNotIn("-offset_x", self.command("win32"))
+
+    def test_mac_region(self):
+        picture = Image.new("RGB", (400, 300), (30, 50, 200))  # blue with a red square
+        picture.paste((200, 30, 30), (100, 50, 180, 130))
+        red, blue = (200, 30, 30), (30, 50, 200)
+        for region, colours in (("100,50,80,80", (red, red, red)), (None, (red, blue, blue))):
+            cmd = self.command("darwin", region)
+            first, last = cmd.index("-f"), cmd.index("-i") + 1
+            self.assertEqual((cmd[first + 1], cmd[last]), ("avfoundation", "Capture screen 0:none"))
+            with tempfile.TemporaryDirectory() as d:
+                path = str(Path(d) / "screen.png")
+                picture.save(path)
+                cmd[first:last + 1] = ["-i", path]  # instead of the screen
+                frame = subprocess.run(cmd, stdout=subprocess.PIPE, check=True).stdout
+            self.assertEqual(len(frame), stream.RGB_FRAME_BYTES)
+            shown = Image.frombytes("RGB", (W, H), frame)
+            for at, colour in zip(((70, 70), (2, 2), (237, 237)), colours):
+                off = max(abs(a - b) for a, b in zip(shown.getpixel(at), colour))
+                self.assertLessEqual(off, 2, f"{at} became {shown.getpixel(at)}")
+
+    def test_mac_permission(self):
+        with mock.patch.object(stream.ctypes, "CDLL") as library:
+            library.return_value.CGRequestScreenCaptureAccess.return_value = True
+            stream.check_screen_permission()
+            library.return_value.CGRequestScreenCaptureAccess.return_value = False
+            with self.assertRaisesRegex(SystemExit, "System Settings"):
+                stream.check_screen_permission()
+
+
+class ExitCode(unittest.TestCase):
+    def run_stream(self, *args) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-B", stream.__file__, *args, "--null"], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+
+    def test_ffmpeg_fails(self):
+        p = self.run_stream("no such file.mp4")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("ffmpeg stopped with an error", p.stdout)
+
+    def test_end_of_video(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "short.mkv")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=240x240:rate=30",
+                            "-frames:v", "5", "-c:v", "ffv1", path], check=True)
+            for more in ([], ["--max-frames", "2"], ["--codec", "raw"]):
+                p = self.run_stream(path, "--no-drop", *more)
+                self.assertEqual(p.returncode, 0, p.stdout)
+                self.assertIn("done: 2 frames" if "--max-frames" in more else "done: 5 frames", p.stdout)
 
 
 class Sizes(unittest.TestCase):

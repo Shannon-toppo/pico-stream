@@ -12,11 +12,23 @@ permissions:
 
 jobs:
   pc-tests:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install ffmpeg and Pillow
+      - name: Install ffmpeg and Pillow (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-pil
+      - name: Install ffmpeg and Pillow (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ffmpeg
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install Pillow
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Run tests
         run: python3 firmware/test/run_tests.py --sanitize

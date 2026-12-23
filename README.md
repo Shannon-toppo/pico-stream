@@ -47,6 +47,7 @@ SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハード�
    | `pico2-untested` | Pico 2 | Pico 2 の実機でテストしていないため、動作は保証できない |
 
 3. Pico の BOOTSEL を押しながら USB につなぎ、出てきたドライブへ `.uf2` をコピーします。再起動して液晶にカラーバーが出れば成功です。
+   Mac の Finder でコピーに失敗するときは、ターミナルで `cp -X <ファイル名>.uf2 /Volumes/RPI-RP2/` を試してください。
 4. PC に Python 3.9 以降と ffmpeg を入れ、展開したフォルダで次を実行します。
 
    ```powershell
@@ -54,6 +55,8 @@ SPI の信号は PIO で作ります。200MHz 動作では 66.7MHz（ハード�
    pip install -r requirements.txt
    python stream.py video.mp4
    ```
+
+   Mac では [Mac で使うとき](#mac-で使うとき) の手順で準備します。
 
 ほかの使い方は [PC側](#pc側)、映像が乱れるときやコマ落ちするときは [調整](#調整) を見てください。
 書き込みに失敗したり起動しなかったりしても、BOOTSEL を押しながらつなげば別の `.uf2` を書き込めます。
@@ -127,7 +130,7 @@ JPEG デコーダの内側のループは、`-Ram` を付けなくても常に R
 RAM 使用量は RP2040 で 256KB 中 約243KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
 
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
-2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。
+2回目以降は、COMポート（Mac では `/dev/cu.usbmodem…`）を1200baudで開くと BOOTSEL モードで再起動します。
 
 ### 配布用の zip を作る
 
@@ -166,6 +169,35 @@ Pico の統計は起動時からの累計なので、PC は接続時と終了時
 途中で Pico が再起動していた場合は、累計を `pico (since Pico boot)` と表示します。
 `done:` の行の `quality` は使った画質の平均です（ffmpeg の `-q:v` と同じ目盛りで、0.5 が最高）。
 
+終了コードは、ffmpeg が動画を読めなかったときや Pico が見つからないときに1になります。
+
+### Mac で使うとき
+
+[Homebrew](https://brew.sh/ja/) で ffmpeg を入れ、Python のライブラリは仮想環境（venv）に入れます。
+Homebrew の Python は、仮想環境の外での `pip install` を受け付けません。
+
+```bash
+brew install ffmpeg
+cd host
+python3 -m venv .venv
+source .venv/bin/activate         # ターミナルを開くたびに実行する
+pip install -r requirements.txt
+python stream.py video.mp4
+```
+
+使い方は Windows と同じです。ポートを指定するときは `--port /dev/cu.usbmodem1101` のように書きます。名前は `ls /dev/cu.usbmodem*` で調べられます。
+
+画面キャプチャ（`desktop`）には次の違いがあります。
+
+- 「システム設定」→「プライバシーとセキュリティ」→「画面収録とシステムオーディオ録音」で、使っているターミナルアプリを許可し、アプリを起動し直してください。
+- 映すのはメインディスプレイだけです。
+- `--region` は画素で指定します。Retina ディスプレイでは、スクリーンショットのときなどに表示される座標の2倍です。画面からはみ出す範囲は画面に収まる位置へずらし、画面より大きい範囲はエラーになります。
+- 画面をキャプチャする ffmpeg を同時に2つ動かすと、どちらも映像が届かず止まります。
+
+> [!NOTE]
+> Mac では Pico の実機をつないだ確認をまだしていません。確認したのは、動画の変換、画面キャプチャ、疑似シリアルポートへの送信、PC上のテストです（macOS 27、Apple M5）。
+> `firmware/build.ps1` と `release.ps1` は Windows 用です。`.uf2` は OS に関係なく同じものを使えます。
+
 ## 通信プロトコル
 
 ヘッダはどれも12バイトです。データ部は Pico の受信枠（24KB×4）の1つに収まる必要があります。
@@ -199,11 +231,11 @@ Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か
 ### PC上（Pico なし）
 
 ```powershell
-python firmware/test/run_tests.py
+python firmware/test/run_tests.py   # Mac では python3
 ```
 
-gcc だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。`stream.py` のテストには ffmpeg と Pillow も必要です。Pico 用のソースをそのまま PC でコンパイルして調べます。
-PR と `master` へのプッシュでは、GitHub Actions が同じテストを自動で実行します（Linux、`--sanitize` でメモリの範囲外アクセスも検査）。
+gcc（Mac では Xcode コマンドラインツールの clang）だけで動き、数秒で終わります（別のコンパイラは環境変数 `CC` で指定）。`stream.py` のテストには ffmpeg と Pillow も必要です。Pico 用のソースをそのまま PC でコンパイルして調べます。
+PR と `master` へのプッシュでは、GitHub Actions が同じテストを自動で実行します（Linux と macOS、`--sanitize` でメモリの範囲外アクセスも検査）。
 
 | テスト | 調べること |
 |---|---|
@@ -211,7 +243,7 @@ PR と `master` へのプッシュでは、GitHub Actions が同じテストを�
 | `test_jpeg420.c` | デコーダ（C 版の内側ループ）。テスト内で 4:2:0 と 4:4:4 の JPEG を作り、倍精度の IDCT で計算した色と比べる。リスタートマーカー、長い符号、非対応形式、壊れたデータも試す |
 | `test_lcd.c` | 液晶ドライバ。偽の Pico SDK と偽の GC9A01 につなぎ、2つのコアの転送が積んだ順に届くか、送信中のバッファを上書きしないかを調べる。PIO とハードウェア SPI の両方 |
 | `test_jpeg.c` | `stream.py` が実際に送るデータを1画面に組み上げ、円の内側の全画素を確かめる（ffmpeg か Pillow がなければ飛ばす） |
-| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、色数と 4:4:4 の自動選択、JPEG が1フレームの上限に収まるか、送信が遅いときの調整（ffmpeg か Pillow がなければ飛ばす） |
+| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、色数と 4:4:4 の自動選択、JPEG が1フレームの上限に収まるか、送信が遅いときの調整、画面キャプチャの範囲指定、終了コード（ffmpeg か Pillow がなければ飛ばす） |
 
 `test_jpeg` は、手元の動画でも使えます。
 
