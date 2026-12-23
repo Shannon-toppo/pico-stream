@@ -27,7 +27,11 @@
 #define CLIP_LO 256
 #define CLIP_HI 512
 static uint16_t clip_r[CLIP_LO + CLIP_HI], clip_g[CLIP_LO + CLIP_HI], clip_b[CLIP_LO + CLIP_HI];  // RGB565
-static uint8_t clip_8[CLIP_LO + CLIP_HI];  // RGB888, all channels; rounded to 6 bits
+// RGB888, all channels, rounded to 6 bits. Both parts of the index are in quarters
+// here (Y keeps FINE of its fraction bits): with whole numbers, the two roundings
+// before the one to 6 bits often add up to the wrong level.
+#define FINE 2  // also hard-coded in jpeg420_m0.S
+static uint8_t clip_8[(CLIP_LO + CLIP_HI) << FINE];
 
 // Chroma value -> start of the Y index in the tables above. Green depends on
 // both: the Cb part is a pointer, the Cr part an offset in bytes.
@@ -70,9 +74,15 @@ void jpeg420_init(void) {
         clip_r[i] = (uint16_t)((v & 0xF8) << 8);
         clip_g[i] = (uint16_t)((v & 0xFC) << 3);
         clip_b[i] = (uint16_t)(v >> 3);
+    }
+    for (int i = 0; i < (CLIP_LO + CLIP_HI) << FINE; i++) {
+        // The middle of the values with this index, in eighths. DC_BIAS has added a
+        // half (4 eighths), which is meant for whole numbers.
+        int v = 2 * (i - (CLIP_LO << FINE)) + 1 - 4;
+        v = v < 0 ? 0 : v > 8 * 255 ? 8 * 255 : v;
         // The panel cuts off the lower 2 bits, and its 0..63 span the same range as
         // 0..255: round to the nearest of its levels here, where it costs nothing.
-        clip_8[i] = (uint8_t)((v * 63 + 127) / 255 << 2);
+        clip_8[i] = (uint8_t)((v * 63 + 4 * 255) / (8 * 255) << 2);
     }
     for (int i = 0; i < 256; i++) {
         const int d = i - 128;
@@ -80,14 +90,26 @@ void jpeg420_init(void) {
         const int cr_r = CLIP_LO + ((5742 * d + 2048) >> 12), cr_g = (-2925 * d + 2048) >> 12;
         cb_table[JPEG420_RGB565][i] = (cb_entry_t){(const uint8_t *)(clip_g + cb_g), (const uint8_t *)(clip_b + cb_b)};
         cr_table[JPEG420_RGB565][i] = (cr_entry_t){(const uint8_t *)(clip_r + cr_r), cr_g * 2};
-        cb_table[JPEG420_RGB888][i] = (cb_entry_t){clip_8 + cb_g, clip_8 + cb_b};
-        cr_table[JPEG420_RGB888][i] = (cr_entry_t){clip_8 + cr_r, cr_g};
+
+        const uint8_t *const fine = clip_8 + (CLIP_LO << FINE);
+        const int shift = 12 - FINE, half = 1 << (shift - 1);
+        cb_table[JPEG420_RGB888][i] =
+            (cb_entry_t){fine + ((-1409 * d + half) >> shift), fine + ((7258 * d + half) >> shift)};
+        cr_table[JPEG420_RGB888][i] =
+            (cr_entry_t){fine + ((5742 * d + half) >> shift), (-2925 * d + half) >> shift};
     }
 }
 
 // ---------------------------------------------------------------- inner loops
 
 static inline int clamp255(int32_t v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+// An IDCT output as an index into the colour tables, with `fine` fraction bits.
+static inline int32_t sample(int32_t v, int fine) {
+    const int32_t max = (256 << fine) - 1;
+    v >>= FRACTION - fine;
+    return v < 0 ? 0 : v > max ? max : v;
+}
 
 static inline void refill(jpeg420_bits_t *in) {
     if (in->left < 0) {
@@ -266,24 +288,24 @@ static inline int used_columns(uint32_t flags) {
     return cols & 0xF0 ? 8 : cols & 0x0C ? 4 : 2;
 }
 
-static inline void row(const int32_t *work, int n, int32_t p[8]) {
+static inline void row(const int32_t *work, int n, int fine, int32_t p[8]) {
     int32_t t[8];
     idct8(work, n, t);
-    p[0] = clamp255((t[0] + t[7]) >> FRACTION);
-    p[1] = clamp255((t[1] + t[6]) >> FRACTION);
-    p[2] = clamp255((t[2] + t[5]) >> FRACTION);
-    p[3] = clamp255((t[3] - t[4]) >> FRACTION);
-    p[4] = clamp255((t[3] + t[4]) >> FRACTION);
-    p[5] = clamp255((t[2] - t[5]) >> FRACTION);
-    p[6] = clamp255((t[1] - t[6]) >> FRACTION);
-    p[7] = clamp255((t[0] - t[7]) >> FRACTION);
+    p[0] = sample(t[0] + t[7], fine);
+    p[1] = sample(t[1] + t[6], fine);
+    p[2] = sample(t[2] + t[5], fine);
+    p[3] = sample(t[3] - t[4], fine);
+    p[4] = sample(t[3] + t[4], fine);
+    p[5] = sample(t[2] - t[5], fine);
+    p[6] = sample(t[1] - t[6], fine);
+    p[7] = sample(t[0] - t[7], fine);
 }
 
 void jpeg420_rows_c(const int32_t *work, uint16_t *out, uint32_t flags) {
     const int n = used_columns(flags);
     for (int r = 0; r < 8; r++, work += 8) {
         int32_t p[8];
-        row(work, n, p);
+        row(work, n, 0, p);
         for (int i = 0; i < 8; i++, out += 2) *out = (uint16_t)(p[i] * 8);
     }
 }
@@ -293,7 +315,7 @@ void jpeg420_rows_y565(const int32_t *work, uint8_t *out, uint32_t flags, const 
     const int n = used_columns(flags);
     for (int r = 0; r < 8; r++, work += 8, out += stride) {
         int32_t p[8];
-        row(work, n, p);
+        row(work, n, 0, p);
         for (int i = 0; i < 8; i++) {
             const uint8_t *const *t = rgb[i / 2];
             ((uint16_t *)out)[i] = (uint16_t)(((const uint16_t *)t[0])[p[i]] | ((const uint16_t *)t[1])[p[i]] |
@@ -308,7 +330,7 @@ void jpeg420_rows_y888(const int32_t *work, uint8_t *out, uint32_t flags, const 
     const int n = used_columns(flags);
     for (int r = 0; r < 8; r++, work += 8, out += stride) {
         int32_t p[8];
-        row(work, n, p);
+        row(work, n, FINE, p);
         for (int i = 0; i < 8; i++)
             for (int c = 0; c < 3; c++) out[i * 3 + c] = rgb[i / 2][c][p[i]];
         if (r & 1) rgb += 8;
@@ -320,7 +342,7 @@ void jpeg420_rows_y444(const int32_t *work, uint8_t *out, uint32_t flags, const 
     const int n = used_columns(flags);
     for (int r = 0; r < 8; r++, work += 8, out += stride, rgb += 8) {
         int32_t p[8];
-        row(work, n, p);
+        row(work, n, FINE, p);
         for (int i = 0; i < 8; i++)
             for (int c = 0; c < 3; c++) out[i * 3 + c] = rgb[i][c][p[i]];
     }
@@ -473,11 +495,13 @@ static uint8_t *unstuff(uint8_t *d, const uint8_t *s, const uint8_t *end) {
 
 // ---------------------------------------------------------------- blocks
 
-// Y of a flat block, limited to what the colour tables cover.
-static inline int32_t flat_level(int32_t dc) { return clamp255(dc >> FRACTION); }
+// Y of a flat block, as an index into the colour tables.
+static inline int32_t flat_level(jpeg420_format_t format, int32_t dc) {
+    return sample(dc, format == JPEG420_RGB888 ? FINE : 0);
+}
 
-// Fill w x h pixels with one colour, given by Y and the tables of its chroma.
-// w must be 2 or a multiple of 4.
+// Fill w x h pixels with one colour, given by Y (from flat_level()) and the tables
+// of its chroma. w must be 2 or a multiple of 4.
 static void fill(jpeg420_format_t format, uint8_t *out, int w, int h, uint32_t stride, const uint8_t *const rgb[3],
                  int32_t y) {
     if (format == JPEG420_RGB565) {
@@ -545,7 +569,7 @@ static void output_mcu444(jpeg420_t *j, const uint32_t flags[3], uint8_t *out, u
         }
         return;
     }
-    const int32_t y = flat_level(j->coef[0][0]);
+    const int32_t y = flat_level(JPEG420_RGB888, j->coef[0][0]);
     j->coef[0][0] = 0;
     if (flat_chroma) {
         fill(JPEG420_RGB888, out, 8, 8, stride, flat, y);
@@ -577,7 +601,7 @@ static void output_mcu420(jpeg420_t *j, const uint32_t flags[6], uint8_t *out, u
             (format == JPEG420_RGB565 ? jpeg420_rows_y565 : jpeg420_rows_y888)(j->work, o, flags[i], rgb, stride);
             continue;
         }
-        const int32_t y = flat_level(j->coef[i][0]);  // no AC coefficients: one Y for all 8x8 pixels
+        const int32_t y = flat_level(format, j->coef[i][0]);  // no AC coefficients: one Y for all 8x8 pixels
         j->coef[i][0] = 0;
         if (flat_chroma) {
             fill(format, o, 8, 8, stride, flat, y);

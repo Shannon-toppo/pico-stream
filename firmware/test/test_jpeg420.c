@@ -177,8 +177,11 @@ static void test_pixels(void) {
                         }
                 }
         printf("  %-6s blocks: error %.2f average, %.1f worst (of 255)\n", names[style], sum / n, worst);
-        // The IDCT's multipliers have 8 fraction bits and the pixel is rounded twice.
-        CHECK(worst <= 4 && sum / n <= 0.3, "%s blocks are not accurate enough", names[style]);
+        // The IDCT's multipliers have 8 fraction bits. For RGB565, Y and the chroma
+        // offsets are rounded to whole numbers as well, for RGB888 only to quarters.
+        const bool fine = format == JPEG420_RGB888;
+        CHECK(worst <= (fine ? 2 : 4) && sum / n <= (fine ? 0.11 : 0.3), "%s blocks are not accurate enough",
+              names[style]);
         pixels += n;
     }
     if (format == JPEG420_RGB888) {  // RGB565 is cut off, not rounded

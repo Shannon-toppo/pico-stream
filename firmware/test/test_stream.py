@@ -101,6 +101,49 @@ class Colours(unittest.TestCase):
         self.assertEqual(stream.input_color_matrix("no such file.mp4"), "auto")
 
 
+class FrameRate(unittest.TestCase):
+    """Without --fps, every frame of a video is shown exactly once, up to 30 per second."""
+
+    def make(self, folder: str, rate: str, filters: str = "null", name: str = "clip.mkv", codec: str = "ffv1") -> str:
+        path = str(Path(folder) / name)  # in mkv, timestamps are whole milliseconds
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size=240x240:rate={rate}", "-vf",
+                        filters, "-fps_mode", "passthrough", "-frames:v", "60", "-c:v", codec, path], check=True)
+        return path
+
+    def test_own_rate(self):
+        for rate, want in (("24000/1001", 24000 / 1001), ("24", 24), ("25", 25), ("12", 12), ("30", 30), ("60", 30)):
+            with self.subTest(rate=rate), tempfile.TemporaryDirectory() as d:
+                self.assertAlmostEqual(stream.input_fps(self.make(d, rate)), want, delta=0.002 * want)
+
+    def test_no_frame_twice(self):
+        for rate in ("24000/1001", "24"):
+            with self.subTest(rate=rate), tempfile.TemporaryDirectory() as d:
+                path = self.make(d, rate)
+                args = Namespace(input=path, fit="crop", fps=stream.input_fps(path), codec="jpeg", loop=False)
+                out = subprocess.run(stream.ffmpeg_command(args), stdout=subprocess.PIPE, check=True).stdout
+                frames = [out[i:i + stream.RGB_FRAME_BYTES] for i in range(0, len(out), stream.RGB_FRAME_BYTES)]
+                self.assertEqual((len(frames), len(set(frames))), (60, 60))
+
+    def test_variable_rate(self):
+        with tempfile.TemporaryDirectory() as d:  # 30 fps at first, then only every third frame
+            path = self.make(d, "30", "select=lt(n\\,30)+not(mod(n\\,3))", "clip.mp4", "mpeg4")
+            self.assertEqual(stream.video_info(path)["avg_frame_rate"], "900/59")  # 15 fps on average
+            self.assertEqual(stream.input_fps(path), 30)
+
+    def test_unknown(self):
+        self.assertEqual(stream.input_fps("no such file.mp4"), 30)
+        with mock.patch.object(stream, "video_info", return_value={"r_frame_rate": "24/1", "avg_frame_rate": "0/0"}):
+            self.assertEqual(stream.input_fps("x"), 30)
+
+    def test_option(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.make(d, "24")
+            for source, more, want in ((path, [], 24), (path, ["--fps", "15"], 15), ("testsrc", [], 30)):
+                p = subprocess.run([sys.executable, "-B", stream.__file__, source, *more, "--max-frames", "2", "--null"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                self.assertIn(f"at {want} fps to null", p.stdout)
+
+
 class Desktop(unittest.TestCase):
     """Screen capture, without a screen: CI has none, or no permission to record it."""
 

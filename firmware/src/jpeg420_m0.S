@@ -645,8 +645,8 @@ rows_c8:
     strh r6, [r1, #(\n * 2)]
 .endm
 
-.macro PIXEL888 n
-    lsrs r5, #8
+.macro PIXEL888 n       // the index has two fraction bits (FINE in jpeg420.c)
+    lsrs r5, #6
     ldrb r6, [r2, r5]
     strb r6, [r1, #(\n * 3)]
     ldrb r6, [r3, r5]
