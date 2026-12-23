@@ -9,7 +9,7 @@ import random
 import subprocess
 import sys
 import tempfile
-import time
+import threading
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -279,18 +279,21 @@ class Pacing(unittest.TestCase):
             self.assertLessEqual(budget, full)
 
     def test_prefetch(self):
-        def slow():
-            for i in range(10):
-                time.sleep(0.02)
+        """The next item is made while the last one is still in use. Checked
+        without a clock: a busy CI machine may sleep far longer than asked."""
+        started = [threading.Event() for _ in range(10)]
+
+        def items():
+            for i, event in enumerate(started):
+                event.set()
                 yield i
 
-        t0 = time.perf_counter()
         got = []
-        for i in stream.prefetch(slow()):
-            time.sleep(0.02)  # at the same time as the one above
+        for i in stream.prefetch(items()):
+            if i + 1 < len(started):
+                self.assertTrue(started[i + 1].wait(10), f"item {i + 1} was not started while {i} was in use")
             got.append(i)
         self.assertEqual(got, list(range(10)))
-        self.assertLess(time.perf_counter() - t0, 0.36)
 
     def test_prefetch_passes_errors_on(self):
         def broken():
