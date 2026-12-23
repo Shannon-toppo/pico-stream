@@ -11,8 +11,8 @@
 // a frame is complete when the next payload starts at or above the last one.
 //
 // The first payloads are then shown again, all with one decoder and with the
-// colour depth changing from payload to payload (4:4:4 has only one: it must be
-// refused with 16 bits). With a third argument, that many randomly damaged copies of the payloads are
+// colour depth and the dither changing from payload to payload (4:4:4 has only one
+// depth: it must be refused with 16 bits). With a third argument, that many randomly damaged copies of the payloads are
 // decoded afterwards: the decoder may refuse them, but must stay in bounds.
 //
 // The frames are written as 240x240 RGB, 8 bits each (ffmpeg: rawvideo, rgb24).
@@ -171,7 +171,7 @@ static void end_frame(void) {
 }
 
 // Show one payload as the firmware does, and note what should come out.
-static void show(uint8_t *payload, uint32_t len, int x, int y, bool deep_color) {
+static void show(uint8_t *payload, uint32_t len, int x, int y, jpeg420_format_t format) {
     static uint8_t copy[PAYLOAD_MAX];
     static jpeg420_t plain_decoder;
     static const jpeg420_sink_t plain_sink = {plain_span, plain_draw, NULL};
@@ -179,12 +179,14 @@ static void show(uint8_t *payload, uint32_t len, int x, int y, bool deep_color) 
     last_y = y;
     memcpy(copy, payload, len);
     plain_y = y;
-    plain_format = deep_color ? JPEG420_RGB888 : JPEG420_RGB565;
+    plain_format = format;
     jpeg420_decode(&plain_decoder, copy, len, LCD_H - y, plain_format, &plain_sink);
 
     const unsigned before = blits, hooks_before = hooks;
     current = one_decoder ? 0 : (int)(payloads & 1);
-    if (jpeg_frame_show(current, payload, len, x, y, deep_color, on_block)) errors++;
+    if (jpeg_frame_show(current, payload, len, x, y, format != JPEG420_RGB565, format == JPEG420_RGB888_DITHERED,
+                        on_block))
+        errors++;
     if (inflight[current] >= (unsigned)JPEG420_BUFFERS(plain_format)) {
         fprintf(stderr, "payload %u: every pixel buffer still in use\n", payloads);
         exit(1);
@@ -212,8 +214,7 @@ int main(int argc, char **argv) {
     jpeg_frame_init();
     uint8_t hdr[12];
     while (fread(hdr, 1, 12, in) == 12) {
-        const bool deep_color = memcmp(hdr, "PSJ2", 4) == 0;
-        if (!deep_color && memcmp(hdr, "PSJ1", 4) != 0) {
+        if (memcmp(hdr, "PSJ", 3) != 0 || hdr[3] < '1' || hdr[3] > '3') {
             fprintf(stderr, "not a JPEG stream\n");
             return 1;
         }
@@ -225,7 +226,8 @@ int main(int argc, char **argv) {
             sample_y[samples] = y;
             sample_len[samples++] = len;
         }
-        show(payload, len, x, y, deep_color);
+        static const jpeg420_format_t formats[] = {JPEG420_RGB565, JPEG420_RGB888, JPEG420_RGB888_DITHERED};
+        show(payload, len, x, y, formats[hdr[3] - '1']);
     }
     if (payloads) end_frame();
     printf("decoded %u payloads into %u frames, %u errors, %.1f%% of panel pixels sent\n", payloads, frames, errors,
@@ -237,12 +239,13 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < samples; i++) {
         memcpy(payload, sample[i], sample_len[i]);
         const bool only_deep = is_444(payload, sample_len[i]);
-        if (only_deep && !jpeg_frame_show(0, payload, sample_len[i], 0, sample_y[i], false, NULL)) {
+        if (only_deep && !jpeg_frame_show(0, payload, sample_len[i], 0, sample_y[i], false, false, NULL)) {
             fprintf(stderr, "4:4:4 with 16 bits per pixel was not refused\n");
             return 1;
         }
         memcpy(payload, sample[i], sample_len[i]);
-        show(payload, sample_len[i], 0, sample_y[i], only_deep || i & 1);
+        show(payload, sample_len[i], 0, sample_y[i],
+             i % 3 == 0 && !only_deep ? JPEG420_RGB565 : i % 3 == 1 ? JPEG420_RGB888 : JPEG420_RGB888_DITHERED);
     }
     if (samples) end_frame();
     printf("changing colour depth: OK\n");
@@ -254,7 +257,7 @@ int main(int argc, char **argv) {
         memcpy(payload, sample[k], sample_len[k]);
         current = i & 1;
         const uint32_t len = damage(payload, sample_len[k]);
-        if (jpeg_frame_show(current, payload, len, 0, i & 2 ? 128 : 0, rnd() % 4 == 0, NULL)) refused++;
+        if (jpeg_frame_show(current, payload, len, 0, i & 2 ? 128 : 0, rnd() % 4 == 0, rnd() % 2 == 0, NULL)) refused++;
     }
     if (damaged) printf("survived %d damaged payloads, %d of them refused\n", damaged, refused);
     return errors ? 1 : 0;

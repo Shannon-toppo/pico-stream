@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import io
 import json
 import queue
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+from fractions import Fraction
 
 W = H = 240
 RAW_FRAME_BYTES = W * H * 2
@@ -41,12 +43,14 @@ RGB_FRAME_BYTES = W * H * 3
 MAGIC_RAW = b"PSF1"
 MAGIC_JPEG = b"PSJ1"  # shown with 16 bits per pixel
 MAGIC_JPEG18 = b"PSJ2"  # shown with 18 bits per pixel
+MAGIC_DITHERED = b"PSJ3"  # the same, dithered
 MAGIC_INFO = b"PSI?"
 PICO_VID = 0x2E8A
 DEFAULT_MAX_PAYLOAD = 24576  # used only without a device (--null / --save)
 PIXELS_SENT = 48384  # per frame, those inside the round panel
 FULL_CHROMA_CYCLES = 6_000_000  # of each Pico core per 4:4:4 frame: 5.0 million measured at worst, plus 20 %
 SPLIT_Y = 128  # top JPEG covers rows 0..127; a multiple of 16 (one 4:2:0 MCU row)
+DEFAULT_FPS = 30
 USB_BYTES_PER_S = 860_000  # planned for JPEG frames: 90 % of what USB really carries
 
 
@@ -79,8 +83,9 @@ def raw_header(x: int, y: int, w: int, h: int) -> bytes:
     return MAGIC_RAW + struct.pack("<4H", x, y, w, h)
 
 
-def jpeg_header(x: int, y: int, length: int, deep_color: bool = False) -> bytes:
-    return (MAGIC_JPEG18 if deep_color else MAGIC_JPEG) + struct.pack("<2HI", x, y, length)
+def jpeg_header(x: int, y: int, length: int, deep_color: bool = False, dither: bool = False) -> bytes:
+    magic = MAGIC_DITHERED if dither else MAGIC_JPEG18 if deep_color else MAGIC_JPEG
+    return magic + struct.pack("<2HI", x, y, length)
 
 
 def deep_color_max_fps(info: dict) -> float:
@@ -118,8 +123,13 @@ def use_full_chroma(args, info: dict, deep_color: bool) -> bool:
     return args.chroma == "444"
 
 
+def check_dither(args, info: dict, deep_color: bool) -> None:
+    if args.dither and not (deep_color and info.get("dither") == "1"):
+        sys.exit("--dither needs --codec jpeg, 18-bit colour and a Pico with the current pico_stream.uf2.")
+
+
 def parse_info(line: str) -> dict:
-    """'PSTREAM 3 240x240 rp2040 fw=1.0.0 sys=200MHz spi=66666666 ...' -> dict."""
+    """'PSTREAM 3 240x240 rp2040 fw=1.1.0 sys=200MHz spi=66666666 ...' -> dict."""
     parts = line.split()
     info = {"line": line, "version": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0}
     for p in parts[2:]:
@@ -136,7 +146,8 @@ def parse_info(line: str) -> dict:
 
 class NullSink:
     name = "null (discarded)"
-    info = {"version": 3, "max": str(DEFAULT_MAX_PAYLOAD), "jpeg": "1", "dec": "2", "depth": "18", "chroma": "444"}
+    info = {"version": 3, "max": str(DEFAULT_MAX_PAYLOAD), "jpeg": "1", "dec": "2", "depth": "18", "chroma": "444",
+            "dither": "1"}
 
     def write(self, data: bytes) -> None:
         pass
@@ -247,18 +258,38 @@ def open_device(port: str | None):
 # --------------------------------------------------------------------------
 
 
+@functools.lru_cache
+def video_info(path: str) -> dict:
+    """What ffprobe says about a file's video; empty if it says nothing."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=height,color_space,r_frame_rate,avg_frame_rate", "-of", "json", path],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        return json.loads(out)["streams"][0]
+    except (OSError, ValueError, KeyError, IndexError):
+        return {}
+
+
 def input_color_matrix(path: str) -> str:
     """The YUV-to-RGB matrix ffmpeg should use for a file ("auto": the one the
     file names). Without a name ffmpeg takes BT.601, but HD video is BT.709."""
-    try:
-        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                              "stream=height,color_space", "-of", "json", path],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-        video = json.loads(out)["streams"][0]
-    except (OSError, ValueError, KeyError, IndexError):
-        return "auto"
+    video = video_info(path)
     unnamed = video.get("color_space", "unknown") == "unknown"
     return "bt709" if unnamed and video.get("height", 0) >= 720 else "auto"
+
+
+def input_fps(path: str) -> float:
+    """The frame rate to play a file at: its own if that is below 30. More would
+    only send some frames twice, and leave fewer bytes for each. With a variable
+    rate, the average would skip frames where the video is faster: 30 as well."""
+    video = video_info(path)
+    try:
+        # Lowest rate that has all timestamps on its grid, and frames per second.
+        grid, average = (float(Fraction(video[key])) for key in ("r_frame_rate", "avg_frame_rate"))
+    except (KeyError, ValueError, ZeroDivisionError):
+        return DEFAULT_FPS
+    constant = abs(grid - average) <= 0.01 * average
+    return average if constant and 0 < average < DEFAULT_FPS else DEFAULT_FPS
 
 
 def check_screen_permission() -> None:
@@ -529,11 +560,16 @@ def main() -> None:
                     help="colour resolution of the JPEGs: 444 has a colour for every pixel, 420 for every 2x2; 444 "
                          "needs 18-bit colour (default: 444 up to --fps 33 on a Pico at 200 MHz, otherwise and with "
                          "--split 1 or --benchmark 420)")
+    ap.add_argument("--dither", action="store_true",
+                    help="show colours between two of the panel's 64 levels as a 2x2 pattern of both: smoother "
+                         "gradients, but slight noise in areas of one colour; needs 18-bit colour")
     ap.add_argument("--split", type=int, choices=[1, 2], default=2,
                     help="JPEGs per frame: 2 = top/bottom halves decoded by both Pico cores (default)")
     ap.add_argument("--no-mask", action="store_true",
                     help="keep the corners outside the round panel (normally blanked to speed up decoding)")
-    ap.add_argument("--fps", type=float, default=30, help="source frame rate to sample at (default 30)")
+    ap.add_argument("--fps", type=float,
+                    help=f"frames per second to show (default: those of the video, at most {DEFAULT_FPS}; {DEFAULT_FPS} "
+                         "for a video with a variable rate, the desktop and testsrc)")
     ap.add_argument("--fit", choices=["crop", "pad"], default="crop", help="fill the circle or letterbox")
     ap.add_argument("--loop", action="store_true", help="repeat the video forever")
     ap.add_argument("--region", help="desktop capture area x,y,w,h in pixels (Retina displays: twice the points)")
@@ -546,6 +582,8 @@ def main() -> None:
 
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found on PATH")
+    if args.fps is None:
+        args.fps = DEFAULT_FPS if args.input in ("desktop", "testsrc") else input_fps(args.input)
     if args.input == "desktop" and sys.platform == "darwin":
         check_screen_permission()
 
@@ -570,6 +608,7 @@ def main() -> None:
 
     deep_color = use_deep_color(args, info)
     full_chroma = use_full_chroma(args, info, deep_color)
+    check_dither(args, info, deep_color)
 
     pace = not args.benchmark
     drop = pace and not args.no_drop
@@ -588,8 +627,10 @@ def main() -> None:
         frames = raw_frames(proc.stdout, RAW_FRAME_BYTES)
     mode = "raw"
     if encoder:
-        mode = f"jpeg x{args.split} ({encoder.subsampling}), {18 if deep_color else 16}-bit colour,"
-    print(f"streaming {mode} to {sink.name}  (Ctrl+C to stop)")
+        mode = f"jpeg x{args.split} ({encoder.subsampling}), {18 if deep_color else 16}-bit colour"
+        mode += " (dithered)," if args.dither else ","
+    rate = f"at {args.fps:.5g} fps" if pace else "as fast as possible"
+    print(f"streaming {mode} {rate} to {sink.name}  (Ctrl+C to stop)")
 
     ffmpeg_error = 0
     sent = dropped = too_big = 0
@@ -617,7 +658,7 @@ def main() -> None:
                     too_big += 1
                     continue
                 quality_sum += quality
-                packet = b"".join(jpeg_header(0, i * SPLIT_Y, len(part), deep_color) + part
+                packet = b"".join(jpeg_header(0, i * SPLIT_Y, len(part), deep_color, args.dither) + part
                                   for i, part in enumerate(jpegs))
             else:
                 parts = []

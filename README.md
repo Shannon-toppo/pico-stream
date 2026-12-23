@@ -72,12 +72,16 @@ Pico 用の2種類は、Pico W の実機で動作を確認しています。
 
 | `--fps` | 色数 | 色の細かさ | 1フレームの上限 |
 |---|---|---|---|
-| 30（既定） | 18bit | 4:4:4 | 28KB |
+| 24 | 18bit | 4:4:4 | 35KB |
+| 30 | 18bit | 4:4:4 | 28KB |
 | 50 | 18bit | 4:2:0 | 17KB |
 | 60 | 16bit | 4:2:0 | 14KB |
 
 標準の 125MHz ビルドでは 30fps でも 4:2:0 になり、50fps では 16bit になります。
 `--benchmark` では、特に指定しなければ 16bit、4:2:0、`--quality 5` で測ります。
+
+`--fps` を指定しなければ、動画と同じフレームレートで再生します（最大30fps）。24fps の動画を 30fps で送ると、4コマに1コマが同じ絵の送り直しになり、1フレームに使える容量も減るためです。
+フレームレートが一定でない動画、画面キャプチャ、`testsrc` は 30fps で再生します。
 
 - 圧縮の強さ（`--quality`）：上の表の「1フレームの上限」に収まる範囲で、いちばん良い画質をフレームごとに選びます。この上限は USB で送っても再生に間に合う大きさです。
   数値を指定するとそれが画質の上限になり、収まらないフレームだけ画質を下げて送ります。
@@ -85,6 +89,8 @@ Pico 用の2種類は、Pico W の実機で動作を確認しています。
   1画素3バイトで送るため、約56fpsが上限です。自動で 18bit を使うのは、SPI クロックから計算した上限の9割（66.7MHz で約51fps）までです。
 - 色の細かさ（`--chroma`）：4:4:4 は1画素ごとに色を持つので、色の付いた文字や細い線がにじみません。4:2:0 は 2×2画素で1つの色を共有します。
   4:4:4 を使えるのは 18bit のときだけです。デコードが重いので、自動で使うのは Pico のクロックから計算した上限（200MHz で 33fps、125MHz で 20fps）までです。
+- ディザ（`--dither`）：液晶が出せる64段階の間にある色を、上下の段階を 2×2画素で混ぜて表します。なだらかな部分の段差が目立たなくなる代わりに、一様な色の部分にごく弱い模様が付きます。
+  背景とほとんど同じ明るさの文字は模様に埋もれて見えにくくなることがあります。18bit のときだけ使え、既定ではオフです。
 - 色の規格：動画に記録された規格（HD は多くが BT.709）で RGB に直してから JPEG（BT.601）にします。
   規格の記録がない動画は、高さ720以上なら BT.709、それ未満なら BT.601 とみなします。
 
@@ -127,7 +133,7 @@ Pico 2（RP2350）は保証上限が標準と同じ 150MHz なので変わりま
 `-Ram` は SDK の `copy_to_ram` 方式です。起動時にプログラム全体をフラッシュから RAM へコピーし、RAM 上で実行します。
 フラッシュからの実行は 16KB のキャッシュ経由なので、RAM 実行にするとキャッシュミスがなくなります。
 JPEG デコーダの内側のループは、`-Ram` を付けなくても常に RAM で実行します。
-RAM 使用量は RP2040 で 256KB 中 約243KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
+RAM 使用量は RP2040 で 256KB 中 約246KB です（受信枠 96KB、デコーダの作業領域が2コア分で約48KB、USB の受信バッファ 24KB など）。
 
 できた `pico_stream.uf2` を書き込みます。BOOTSEL を押しながらUSBにつなぎ、出てきたドライブへコピーしてください。
 2回目以降は、COMポートを1200baudで開くと BOOTSEL モードで再起動します。Mac では `stty -f /dev/cu.usbmodem101 1200`（ポート名は `ls /dev/cu.usbmodem*` で調べる）を実行します。
@@ -175,9 +181,10 @@ cd host
 pip install -r requirements.txt   # pyserial、Pillow
 python stream.py video.mp4                      # JPEG で再生（COMポートは自動検出）
 python stream.py video.mp4 --quality 5          # 画質の上限を固定する（0.5〜31、小さいほど高画質。既定は自動）
-python stream.py video.mp4 --fps 60             # 60fpsの動画（既定は30fpsに間引く。色は 16bit、4:2:0 になる）
+python stream.py video.mp4 --fps 60             # 60fpsの動画（既定では30fpsに間引く。色は 16bit、4:2:0 になる）
 python stream.py video.mp4 --color 16           # 色数を固定する（16 または 18）
 python stream.py video.mp4 --chroma 420         # 色の細かさを固定する（420 または 444）
+python stream.py video.mp4 --dither             # 液晶の段階の間にある色を 2×2画素の模様で表す（18bit のときだけ）
 python stream.py video.mp4 --split 1            # 1フレーム1枚のJPEG（コア1だけでデコード）
 python stream.py video.mp4 --no-mask            # 四隅を黒く塗らない（四角い液晶向け）
 python stream.py video.mp4 --loop --fit pad
@@ -236,10 +243,10 @@ Pico は y が画面の上半分（y < 120）のデータをコア1、それ以�
 | 種類 | 内容 |
 |---|---|
 | 無圧縮 | `"PSF1"` + x, y, w, h（各 u16 LE）+ w×h×2 バイト（RGB565 BE）。PC は1フレームを帯に分けて送る |
-| JPEG | `"PSJ1"` + x, y（各 u16 LE）+ 長さ（u32 LE）+ ベースライン JPEG（4:2:0 と、`"PSJ2"` では 4:4:4 も。ほかの形式はエラーとして数え、描かない）。`"PSJ1"` は16bit、`"PSJ2"` は18bitカラーで表示する。画面の下にはみ出した部分は描かない |
-| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 fw=1.0.0 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 chroma=444 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
+| JPEG | `"PSJ1"` + x, y（各 u16 LE）+ 長さ（u32 LE）+ ベースライン JPEG（4:2:0 と、`"PSJ2"`、`"PSJ3"` では 4:4:4 も。ほかの形式はエラーとして数え、描かない）。`"PSJ1"` は16bit、`"PSJ2"` は18bitカラー、`"PSJ3"` はディザ付きの18bitカラーで表示する。画面の下にはみ出した部分は描かない |
+| 問い合わせ | `"PSI?"` → `PSTREAM 3 240x240 rp2040 fw=1.1.0 sys=125MHz spi=... max=24576 jpeg=1 dec=2 depth=18 chroma=444 dither=1 frames=... shown=... c0=... c1=... avg_us=... spi_wait_us=... c0_avg_us=... c0_wait_us=... c1_avg_us=... c1_wait_us=... ram=0 jpeg_err=... resyncs=...` |
 
-PC は問い合わせの応答に `depth=18` と `chroma=444` があるかを調べ、ファームウェアが 18bit と 4:4:4 に対応しているかを確かめます。どちらもない古いファームウェアには 16bit、4:2:0 で送ります。`fw=` はファームウェアの版番号です。
+PC は問い合わせの応答に `depth=18` と `chroma=444` があるかを調べ、ファームウェアが 18bit と 4:4:4 に対応しているかを確かめます。どちらもない古いファームウェアには 16bit、4:2:0 で送ります。`--dither` は、応答に `dither=1` がなければエラーになります。`fw=` はファームウェアの版番号です。
 
 メッセージの合間の 0x00 は読み飛ばします。
 Pico は USB を 8KB 単位で受信し、1回の受信は「8KB たまる」か「64バイト未満の短いパケットが来る」まで終わりません。
@@ -273,7 +280,7 @@ PR と `master` へのプッシュでは、GitHub Actions が同じテストを�
 | `test_jpeg420.c` | デコーダ（C 版の内側ループ）。テスト内で 4:2:0 と 4:4:4 の JPEG を作り、倍精度の IDCT で計算した色と比べる。リスタートマーカー、長い符号、非対応形式、壊れたデータも試す |
 | `test_lcd.c` | 液晶ドライバ。偽の Pico SDK と偽の GC9A01 につなぎ、2つのコアの転送が積んだ順に届くか、送信中のバッファを上書きしないかを調べる。PIO とハードウェア SPI の両方 |
 | `test_jpeg.c` | `stream.py` が実際に送るデータを1画面に組み上げ、円の内側の全画素を確かめる（ffmpeg か Pillow がなければ飛ばす） |
-| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、色数と 4:4:4 の自動選択、JPEG が1フレームの上限に収まるか、送信が遅いときの調整、画面キャプチャの範囲指定、終了コード（ffmpeg か Pillow がなければ飛ばす） |
+| `test_stream.py` | `stream.py` の色の正しさ（HD／SD、色の規格の記録あり／なし）、フレームレート・色数・4:4:4 の自動選択、ディザの指定、JPEG が1フレームの上限に収まるか、送信が遅いときの調整、画面キャプチャの範囲指定、終了コード（ffmpeg か Pillow がなければ飛ばす） |
 
 `test_jpeg` は、手元の動画でも使えます。
 
@@ -291,7 +298,7 @@ python ../../host/stream.py video.mp4 --save j.bin
 
 ```powershell
 .\firmware\build.ps1 -FastClock -Ram -DeviceTest   # → firmware/build/device_test.uf2（Mac では ./firmware/build.sh --fast-clock --ram --device-test）
-python firmware/test/run_device_test.py            # 書き込んだ後に実行（約12秒）
+python firmware/test/run_device_test.py            # 書き込んだ後に実行（約24秒）
 ```
 
 終わったら `pico_stream.uf2` を書き込み直してください。

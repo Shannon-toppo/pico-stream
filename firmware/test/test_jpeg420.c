@@ -48,7 +48,16 @@ static void init_basis(void) {
 
 static int mcu;  // MCU size of the images under test: 16 for 4:2:0, 8 for 4:4:4
 
+static jpeg420_format_t format;  // the one under test
+
 static double clamp(double v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+// What the dither adds to the brightness of a pixel: thresholds an equal quarter
+// of a panel level (4 of 255) apart, neighbours on opposite sides of the middle.
+static double dither(int x, int y) {
+    static const double add[2][2] = {{-1.5, 1.5}, {0.5, -0.5}};
+    return format == JPEG420_RGB888_DITHERED ? add[y & 1][x & 1] : 0;
+}
 
 static void expect_mcu(void *ctx, int mx, int my, const int16_t level[6][64]) {
     (void)ctx;
@@ -59,7 +68,7 @@ static void expect_mcu(void *ctx, int mx, int my, const int16_t level[6][64]) {
             double v = 128;
             for (int k = 0; k < 64; k++)
                 if (level[b][k]) v += level[b][k] * jm_quant(b >= luma, k) * basis[k][p];
-            s[b][p] = clamp(v);
+            s[b][p] = clamp(b < luma ? v + dither(p % 8, p / 8) : v);
         }
     for (int y = 0; y < mcu; y++)
         for (int x = 0; x < mcu; x++) {
@@ -75,7 +84,6 @@ static void expect_mcu(void *ctx, int mx, int my, const int16_t level[6][64]) {
 
 // ------------------------------------------------------------ decoder's side
 
-static jpeg420_format_t format;  // the one under test
 static uint32_t got[MAX][MAX];   // RGB565 or 0xRRGGBB
 static uint8_t drawn[MAX][MAX];
 static int span_lo, span_hi, draws;
@@ -113,7 +121,9 @@ static int decode_at(uint8_t *data, uint32_t len, int max_h) {
     const jpeg420_sink_t sink = {span, draw, got};
     memset(got, 0, sizeof got);
     memset(drawn, 0, sizeof drawn);
-    if (dec.format != format) draws = 0;
+    static int bytes;
+    if (bytes != JPEG420_BYTES_PER_PIXEL(format)) draws = 0;  // buffers of another size
+    bytes = JPEG420_BYTES_PER_PIXEL(format);
     return jpeg420_decode(&dec, data, len, max_h, format, &sink);
 }
 
@@ -172,16 +182,19 @@ static void test_pixels(void) {
                             worst = fmax(worst, e);
                             sum += e;
                             n++;
-                            for (int c = 0; c < 3 && format == JPEG420_RGB888; c++)
+                            for (int c = 0; c < 3 && format != JPEG420_RGB565; c++)
                                 bias[c] += (got[y][x] >> (18 - 8 * c) & 63) * 255.0 / 63 - want[y][x][c];
                         }
                 }
         printf("  %-6s blocks: error %.2f average, %.1f worst (of 255)\n", names[style], sum / n, worst);
-        // The IDCT's multipliers have 8 fraction bits and the pixel is rounded twice.
-        CHECK(worst <= 4 && sum / n <= 0.3, "%s blocks are not accurate enough", names[style]);
+        // The IDCT's multipliers have 8 fraction bits. For RGB565, Y and the chroma
+        // offsets are rounded to whole numbers as well, for RGB888 only to quarters.
+        const bool fine = format != JPEG420_RGB565;
+        CHECK(worst <= (fine ? 2 : 4) && sum / n <= (fine ? 0.11 : 0.3), "%s blocks are not accurate enough",
+              names[style]);
         pixels += n;
     }
-    if (format == JPEG420_RGB888) {  // RGB565 is cut off, not rounded
+    if (format != JPEG420_RGB565) {  // RGB565 is cut off, not rounded
         printf("  average colour is off by %.2f %.2f %.2f\n", bias[0] / pixels, bias[1] / pixels, bias[2] / pixels);
         for (int c = 0; c < 3; c++) CHECK(fabs(bias[c] / pixels) <= 0.2, "channel %d is too bright or too dark", c);
     }
@@ -314,10 +327,21 @@ static void test_damaged(int runs) {
 int main(int argc, char **argv) {
     init_basis();
     jpeg420_init();
-    for (int f = 0; f < 3; f++) {
-        format = f ? JPEG420_RGB888 : JPEG420_RGB565;
-        mcu = f == 2 ? 8 : 16;
-        printf("--- %s to %s\n", f == 2 ? "4:4:4" : "4:2:0", f ? "RGB888" : "RGB565");
+    static const struct {
+        const char *name;
+        int mcu;
+        jpeg420_format_t format;
+    } kinds[] = {
+        {"4:2:0 to RGB565", 16, JPEG420_RGB565},
+        {"4:2:0 to RGB888, dithered", 16, JPEG420_RGB888_DITHERED},
+        {"4:2:0 to RGB888", 16, JPEG420_RGB888},  // the dither has to be off again
+        {"4:4:4 to RGB888, dithered", 8, JPEG420_RGB888_DITHERED},
+        {"4:4:4 to RGB888", 8, JPEG420_RGB888},
+    };
+    for (unsigned k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        format = kinds[k].format;
+        mcu = kinds[k].mcu;
+        printf("--- %s\n", kinds[k].name);
         test_pixels();
         test_visible_columns();
         test_max_height();

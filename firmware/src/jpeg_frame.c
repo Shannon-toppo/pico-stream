@@ -96,7 +96,8 @@ static void draw_block(void *ctx, int x, int y, int pitch, int rows, void *px) {
     lcd_blit_wait(JPEG420_BUFFERS(t->format) - 1);
 }
 
-int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, bool deep_color, void (*on_block)(void)) {
+int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, bool deep_color, bool dither,
+                    void (*on_block)(void)) {
     const jpeg420_format_t format = deep_color ? JPEG420_RGB888 : JPEG420_RGB565;
     if (format != last_format[dec]) {
         lcd_blit_finish();  // the decoder is about to divide up its buffers differently
@@ -104,5 +105,6 @@ int jpeg_frame_show(int dec, uint8_t *data, uint32_t len, int x, int y, bool dee
     }
     target_t t = {x, y, format, on_block};
     const jpeg420_sink_t sink = {block_span, draw_block, &t};
-    return jpeg420_decode(&decoder[dec], data, len, LCD_H - y, format, &sink);
+    return jpeg420_decode(&decoder[dec], data, len, LCD_H - y, deep_color && dither ? JPEG420_RGB888_DITHERED : format,
+                          &sink);
 }
